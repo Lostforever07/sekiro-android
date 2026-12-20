@@ -1806,11 +1806,11 @@ public class Launcher extends Activity {
                 } else {
                     isOn = p.getBoolean(key, false);
                 }
-                Button b = fxBtns[k];
-                if (b == null) continue;
-                b.setText(label + ": " + (isOn ? "ON" : "OFF"));
-                b.setTextColor(isOn ? Color.rgb(24, 18, 8) : Color.rgb(180, 184, 194));
-                b.setBackground(rounded(
+                Button fxBtn = fxBtns[k];
+                if (fxBtn == null) continue;
+                fxBtn.setText(label + ": " + (isOn ? "ON" : "OFF"));
+                fxBtn.setTextColor(isOn ? Color.rgb(24, 18, 8) : Color.rgb(180, 184, 194));
+                fxBtn.setBackground(rounded(
                         isOn ? Color.rgb(236, 194, 48) : Color.argb(215, 28, 30, 38),
                         isOn ? Color.rgb(255, 224, 102) : Color.argb(90, 120, 126, 140), 10));
             }
@@ -1824,15 +1824,15 @@ public class Launcher extends Activity {
                 if (c > 0) lp.leftMargin = u(14);
                 if (idx < fxDefs.length) {
                     final int fIdx = idx;
-                    Button b = new Button(this);
-                    b.setTypeface(uiFont, android.graphics.Typeface.BOLD);
-                    b.setAllCaps(true);
-                    b.setFocusable(false);
-                    b.setMinHeight(0);
-                    b.setMinimumHeight(0);
-                    b.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(23));
-                    b.setPadding(u(14), u(10), u(14), u(10));
-                    b.setOnClickListener(v -> {
+                    Button fxCell = new Button(this);
+                    fxCell.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+                    fxCell.setAllCaps(true);
+                    fxCell.setFocusable(false);
+                    fxCell.setMinHeight(0);
+                    fxCell.setMinimumHeight(0);
+                    fxCell.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(23));
+                    fxCell.setPadding(u(14), u(10), u(14), u(10));
+                    fxCell.setOnClickListener(v -> {
                         android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
                         String key = fxDefs[fIdx][1], mode = fxDefs[fIdx][2];
                         if ("aa_str".equals(mode)) {
@@ -1844,8 +1844,8 @@ public class Launcher extends Activity {
                         refreshFx.run();
                         updateSettingButtons();
                     });
-                    fxBtns[idx] = b;
-                    row.addView(b, lp);
+                    fxBtns[idx] = fxCell;
+                    row.addView(fxCell, lp);
                 } else {
                     row.addView(new View(this), lp);
                 }
