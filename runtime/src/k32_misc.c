@@ -810,8 +810,48 @@ static void RtlLookupFunctionEntry_(CPU *c)
     RET(0);
 }
 static void RtlVirtualUnwind_(CPU *c) { w64_log("[exc] RtlVirtualUnwind (stack walk) - not supported"); RET(0); }
-static void RtlUnwind_(CPU *c) { w64_fatal(c, "RtlUnwind"); }
-static void RtlUnwindEx_(CPU *c) { w64_fatal(c, "RtlUnwindEx"); }
+static void rtl_unwind_impl(CPU *c, const char *who)
+{
+    uint64_t target_frame = A(0);
+    uint64_t target_ip    = A(1);
+    uint64_t exc          = A(2);
+    uint64_t ret_val      = A(3);
+    uint32_t code = exc ? rd32(exc) : 0;
+#ifdef W64_LAZY_JIT
+    extern int w64_jit_longjmp(CPU *c, uint64_t target_rip);
+    if (exc && code == 0x80000026u /* STATUS_LONGJUMP */) {
+        uint64_t jb = rd64(exc + 0x20);
+        if (jb) {
+            uint64_t rip = target_ip ? target_ip : rd64(jb + 0x50);
+            static unsigned nlog;
+            if (nlog < 16 || (nlog % 256) == 0)
+                w64_log("[exc] %s STATUS_LONGJUMP #%u -> rip=%#llx rsp=%#llx ret=%#llx",
+                        who, nlog, (unsigned long long)rip,
+                        (unsigned long long)rd64(jb + 0x10), (unsigned long long)ret_val);
+            nlog++;
+            c->rbx = rd64(jb + 0x08);
+            c->rsp = rd64(jb + 0x10);
+            c->rbp = rd64(jb + 0x18);
+            c->rsi = rd64(jb + 0x20);
+            c->rdi = rd64(jb + 0x28);
+            c->r12 = rd64(jb + 0x30);
+            c->r13 = rd64(jb + 0x38);
+            c->r14 = rd64(jb + 0x40);
+            c->r15 = rd64(jb + 0x48);
+            for (int i = 0; i < 10; i++)
+                memcpy(&c->xmm[6 + i], (const uint8_t *)(uintptr_t)jb + 0x60 + i * 16, 16);
+            c->rax = ret_val;
+            c->rip = rip;
+            if (w64_jit_longjmp(c, rip)) return;
+        }
+    }
+#endif
+    w64_fatal(c, "%s (code=%#x frame=%#llx ip=%#llx ret=%#llx)",
+              who, code, (unsigned long long)target_frame,
+              (unsigned long long)target_ip, (unsigned long long)ret_val);
+}
+static void RtlUnwind_(CPU *c) { rtl_unwind_impl(c, "RtlUnwind"); }
+static void RtlUnwindEx_(CPU *c) { rtl_unwind_impl(c, "RtlUnwindEx"); }
 static void RtlPcToFileHeader_(CPU *c)
 {
     uint64_t pc = A(0);

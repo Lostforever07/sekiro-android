@@ -801,22 +801,7 @@ public class PadView extends View implements TouchOverlay {
             held |= btns[oh].bits;
             if (btns[oh].vk != 0) want[btns[oh].vk] = true;
         }
-        for (int[] m : (contextMode ? KEY_MAP_DIALOG : KEY_MAP_GAME)) if ((held & m[0]) != 0) want[m[1]] = true;
-        // A is confirm everywhere: also send Enter outside dialog context
-        // (privacy/menu prompts show no cursor, so contextMode was false
-        // and A sent only Space, which the prompt ignored - device log
-        // 2026-12-12). Enter is harmless in gameplay; Space stays jump.
-        // HEAL (dpad-up in gameplay) also presses H.
-        if (!contextMode && (held & DPAD_UP) != 0) want[0x48] = true;
-        for (int vk = 0; vk < 256; vk++) {
-            if (want[vk] != vkDown[vk]) {
-                vkDown[vk] = want[vk];
-                try {
-                    if (vk == 0x01 || vk == 0x02) SottrActivity.nativeMouseButton(vk, want[vk]);
-                    else SottrActivity.nativeKey(vk, want[vk]);
-                } catch (Throwable ignored) { }
-            }
-        }
+        // Sekiro reads XInput natively; skip keyboard/mouse mirroring so D-pad and buttons do not double-fire.
         SottrActivity.nativeSetPad(held & 0xFFFF, (held & LT) != 0 ? 255 : 0, (held & RT) != 0 ? 255 : 0,
                 (int) (lx * 32767), (int) (ly * 32767), (int) (rx * 32767), (int) (ry * 32767));
         invalidate();

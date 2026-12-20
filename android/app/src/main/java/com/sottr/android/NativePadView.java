@@ -1237,12 +1237,7 @@ public class NativePadView extends View implements TouchOverlay {
             if (ctrls[o].vk != 0) want[ctrls[o].vk] = true;
         }
         if (!editMode) {
-            for (int vk = 0; vk < 256; vk++) {
-                if (want[vk] != vkDown[vk]) {
-                    vkDown[vk] = want[vk];
-                    try { SottrActivity.nativeKey(vk, want[vk]); } catch (Throwable ignored) { }
-                }
-            }
+            // Sekiro reads XInput natively; skip keyboard mirroring so D-pad and buttons do not double-fire.
             try {
                 SottrActivity.nativeSetPad(held & 0xFFFF, (held & LT) != 0 ? 255 : 0,
                         (held & RT) != 0 ? 255 : 0, (int) (lx * 32767), (int) (ly * 32767),
