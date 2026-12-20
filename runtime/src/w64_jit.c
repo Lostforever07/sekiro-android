@@ -136,7 +136,7 @@ static int32_t se_cpuid_cb(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t 
         out[1] = 0x00040800u;
         /* UE5.4 checks CPUID leaf 1 ECX bit 20 (SSE4.2) in FWindowsPlatformMisc::PlatformPreInit.
          * Keep SSSE3/SSE4.1/AVX disabled so libpng/zlib/CRT stay on verified SSE2 paths. */
-        out[2] = (1u << 13) | (1u << 20);
+        out[2] = (1u << 13); /* CMPXCHG16B only; keep SSE4.2 off so MSVC CRT stays on verified SSE2 paths */
         out[3] = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 11)
                | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
         break;
