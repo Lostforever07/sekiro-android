@@ -104,6 +104,7 @@ void w64_host_path(const char *win, char *out, size_t cap)
                    && getenv("W64_SAVEDIR") && *getenv("W64_SAVEDIR")) {
             /* Sekiro AppData saves live in W64_SAVEDIR */
             snprintf(tmp, sizeof tmp, "%s%s", getenv("W64_SAVEDIR"), norm + 38);
+            if (strstr(tmp, "GraphicsConfig.xml")) w64_log_error("[sekiro] game opened %s", tmp);
             { static int once; if (!once) { once = 1;
               w64_log("[path] Documents saves -> %s (W64_SAVEDIR)", tmp); } }
         } else if (ieq_prefix(norm, VGAME) && (norm[7] == 0 || norm[7] == '\\' || norm[7] == '/')) {

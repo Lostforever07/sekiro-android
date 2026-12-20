@@ -814,9 +814,9 @@ public class Launcher extends Activity {
     // launcher label, chamfered teal glass rows, gold value pills and a
     // moving gold focus glow shared by touch and gamepad.
     private static final int GOLD = Color.rgb(255, 190, 82);
-    private static final int CYAN = Color.rgb(184, 246, 240);
+    private static final int CYAN = Color.rgb(242, 236, 224);
     private static final int CREAM = Color.rgb(243, 236, 222);
-    private static final int CREAM_DIM = Color.rgb(174, 196, 196);
+    private static final int CREAM_DIM = Color.rgb(196, 186, 172);
     private static final int SCREEN_HOME = 0, SCREEN_GRAPHICS = 1, SCREEN_EFFECTS = 2, SCREEN_PERFORMANCE = 3, SCREEN_CONTROLS = 4, SCREEN_OPTIONS = 5;
 
     /** Design units: the approved art is 1280 px tall, so every launcher
@@ -961,7 +961,7 @@ public class Launcher extends Activity {
                 return;
             }
             Paint tp = uiPaint(31, !isEnabled() ? CREAM_DIM
-                    : on ? Color.rgb(255, 232, 190) : Color.rgb(225, 248, 246));
+                    : on ? Color.rgb(255, 232, 190) : Color.rgb(242, 236, 224));
             tp.setShadowLayer(u(4), 0, u(2), Color.argb(200, 0, 0, 0));
             fitText(tp, label, rightLimit - textX, 19);
             boolean hasDetail = detail != null && !detail.isEmpty();
@@ -1724,15 +1724,7 @@ public class Launcher extends Activity {
                         updateSettingButtons();
                     });
         }
-        addChipRow(gfxPage, "Resolution Scale",
-                new String[]{"50%", "75%", "100%"},
-                new String[]{"50", "75", "100"},
-                () -> String.valueOf(getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_GFX_SCALE, 100)),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_GFX_SCALE, Integer.parseInt(val)).apply();
-                    updateSettingButtons();
-                });
-        addChipRow(gfxPage, "Frame Rate Target",
+addChipRow(gfxPage, "Frame Rate Target",
                 new String[]{"30 FPS", "60 FPS", "90 FPS", "120 FPS"},
                 new String[]{"30", "60", "90", "120"},
                 () -> String.valueOf(fpsCap(getSharedPreferences(PREFS, MODE_PRIVATE))),
@@ -1861,6 +1853,11 @@ public class Launcher extends Activity {
         fxQuick.setGravity(Gravity.CENTER_HORIZONTAL);
         Button allOnBtn = new Button(this);
         allOnBtn.setText("ALL ON");
+        allOnBtn.setGravity(Gravity.CENTER);
+        allOnBtn.setPadding(u(14), 0, u(14), 0);
+        allOnBtn.setMinHeight(0);
+        allOnBtn.setMinimumHeight(0);
+        allOnBtn.setIncludeFontPadding(false);
         allOnBtn.setTypeface(uiFont, android.graphics.Typeface.BOLD);
         allOnBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
         allOnBtn.setTextColor(Color.rgb(24, 18, 8));
@@ -1878,6 +1875,11 @@ public class Launcher extends Activity {
         });
         Button allOffBtn = new Button(this);
         allOffBtn.setText("ALL OFF / LIGHT");
+        allOffBtn.setGravity(Gravity.CENTER);
+        allOffBtn.setPadding(u(14), 0, u(14), 0);
+        allOffBtn.setMinHeight(0);
+        allOffBtn.setMinimumHeight(0);
+        allOffBtn.setIncludeFontPadding(false);
         allOffBtn.setTypeface(uiFont, android.graphics.Typeface.BOLD);
         allOffBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
         allOffBtn.setTextColor(Color.rgb(235, 232, 226));
@@ -1916,9 +1918,13 @@ public class Launcher extends Activity {
                 perfLatencyBtn, perfCacheBtn
         });
         perfPage.addView(sectionLabel(R.string.sec_vulkan));
+        registerRow(SCREEN_PERFORMANCE, drvBtn);
+        LinearLayout.LayoutParams drvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, u(92));
+        drvLp.bottomMargin = u(14);
+        perfPage.addView(drvBtn, drvLp);
         addTwoColGrid(perfPage, SCREEN_PERFORMANCE, new RowButton[]{
-                drvBtn, importDrvBtn,
-                removeDrvBtn, null
+                importDrvBtn, removeDrvBtn
         });
         FrameLayout performance = innerScreen(SCREEN_PERFORMANCE, perfPage, screenH, "PERFORMANCE");
         screenRoots[SCREEN_PERFORMANCE] = performance;
@@ -2208,11 +2214,11 @@ public class Launcher extends Activity {
         backPill.setOnClickListener(v -> showScreen(SCREEN_HOME));
         place(f, backPill, contentX, u(50), u(156), u(68));
 
-        TextView h = uiText(52, GOLD);
+        TextView h = uiText(46, GOLD);
         h.setText(titleText);
         h.setLetterSpacing(0.08f);
         h.setShadowLayer(u(6), 0, u(3), Color.argb(200, 30, 16, 0));
-        place(f, h, contentX + u(176), u(46), u(420), u(80));
+        place(f, h, contentX + u(176), u(48), u(540), u(78));
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);

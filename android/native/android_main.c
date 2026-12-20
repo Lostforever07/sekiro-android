@@ -999,6 +999,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (fps_cap != 30 && fps_cap != 60 && fps_cap != 90 && fps_cap != 120) fps_cap = 60;
     const char *preset = getenv("W64_GFX_PRESET");
     if (!preset || !*preset) preset = "balanced";
+    /* Snap Sekiro virtual screen to exact 16:9 so CSWindow accepts GraphicsConfig.xml cleanly */
+    if (g_sw <= 680) { g_sw = 640; g_sh = 360; }
+    else if (g_sw <= 840) { g_sw = 800; g_sh = 450; }
+    else if (g_sw <= 1040) { g_sw = 960; g_sh = 540; }
+    else if (g_sw <= 1180) { g_sw = 1120; g_sh = 630; }
+    else if (g_sw <= 1400) { g_sw = 1280; g_sh = 720; }
     w64_user32_set_screen(g_sw, g_sh);
     hp_wsi_set_screen((uint32_t)g_sw, (uint32_t)g_sh);
     char scr[32];
@@ -1036,14 +1042,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *q_fx  = (e_fx  && *e_fx  == '1') ? "LOW" : base;
             const char *q_wat = (e_wat && *e_wat == '1') ? "LOW" : base;
             const char *q_sha = (e_sha && *e_sha == '1') ? "LOW" : base;
-            const char *q_aa  = (e_aa  && strcmp(e_aa, "off") == 0) ? "DISABLE" : "ENABLE";
+            const char *q_aa  = (e_aa  && strcmp(e_aa, "off") == 0) ? "OFF" : "ON";
             const char *q_mb  = (e_mb  && *e_mb  == '1') ? "MEDIUM" : "DISABLE";
             const char *q_dof = (e_dof && *e_dof == '1') ? "MEDIUM" : "DISABLE";
-            /* Standard 16:9 dimensions so Sekiro CSWindow accepts GraphicsConfig.xml cleanly */
-            int rw = 1280, rh = 720;
-            if (g_sw <= 680) { rw = 640; rh = 360; }
-            else if (g_sw <= 880) { rw = 854; rh = 480; }
-            else if (g_sw <= 1040) { rw = 960; rh = 540; }
+            int rw = g_sw, rh = g_sh;
             char xml[2048];
             int n = snprintf(xml, sizeof xml,
                 "<?xml version=\"1.0\" encoding=\"UTF-16\" ?>\r\n"
