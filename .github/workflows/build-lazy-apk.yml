@@ -1,0 +1,447 @@
+# Clean on-device AOT ARM64 Android APK builder (ZERO copyrighted game files;
+# the phone precompiles the user's own copy on first launch, AOT only, no JIT
+# during gameplay). The workflow FILENAME stays build-lazy-apk.yml on purpose:
+# github.run_number is per workflow file, and versionCode=1000+run_number must
+# keep increasing for in-place updates.
+# Signing keystore comes from repo secrets for stable in-place updates.
+#
+# Caching (save-on-fail): Docker layers via buildx type=gha, plus separate
+# actions/cache restore/save pairs for third-party deps, Cargo, native
+# (Ninja build dir + ccache) and Gradle. Save steps run with if: always()
+# under a per-run unique key, so even a FAILED build saves its partial
+# progress and the next run resumes incrementally (only changed files
+# recompile) instead of starting from zero.
+name: Build AOT APK (Clean, on-device precompile)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Also publish/update a GitHub Release tag with the clean AOT APK'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Release tag name when publish_release=true (e.g. v1.2.0)'
+        type: string
+        required: false
+        default: 'v1.2.0'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-aot-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Full history so per-file commit times can be restored below;
+          # that is what makes Ninja/Cargo/Gradle rebuild only changed
+          # files instead of everything (fresh checkout mtimes are "now").
+          fetch-depth: 0
+
+      - name: Run clean-tree audit (zero copyrighted game bytes)
+        run: python3 tools/audit_clean_tree.py
+
+      # Source invariants only (mapping, HERBS wheel, Native default,
+      # EN/DE strings); cheap, and before any expensive build step.
+      - name: Check native touch invariants (sottr-native-touch-v1)
+        run: python3 tests/check_upscale_spirv.py
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      # ---- Builder image from GHCR (built once, reused every run) ----
+      # Tagged by Dockerfile hash: the image is rebuilt+pushed ONLY when
+      # docker/Dockerfile changes; otherwise CI just pulls it (~1 min)
+      # instead of rebuilding apt/Rust/Android SDK layers every run.
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check builder image in GHCR
+        id: builder
+        env:
+          DF_HASH: ${{ hashFiles('docker/Dockerfile') }}
+        run: |
+          OWNER="$(echo "${{ github.repository_owner }}" | tr "[:upper:]" "[:lower:]")"
+          IMAGE="ghcr.io/${OWNER}/sekiro-android-builder"
+          TAG="df-${DF_HASH:0:16}"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Builder image $IMAGE:$TAG already in GHCR — reusing, no rebuild."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Builder image $IMAGE:$TAG not in GHCR (Dockerfile changed or first run) — building once."
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.builder.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build + push builder image to GHCR (Dockerfile changed only)
+        if: steps.builder.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.builder.outputs.image }}:${{ steps.builder.outputs.tag }}
+            ${{ steps.builder.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Pull builder image from GHCR
+        run: |
+          docker pull "${{ steps.builder.outputs.image }}:${{ steps.builder.outputs.tag }}"
+          docker tag "${{ steps.builder.outputs.image }}:${{ steps.builder.outputs.tag }}" sottrrecomp-build:1
+          docker images sottrrecomp-build:1
+
+      # ---- Restore caches (latest matching prefix wins) ----
+      - name: Restore third-party deps cache
+        id: cache-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: third_party
+          key: deps-${{ hashFiles('tools/fetch_deps.sh') }}
+          restore-keys: |
+            deps-
+
+      - name: Restore Cargo cache (registry + jit/target, legacy internal dir name)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            work/cargo/registry
+            work/cargo/git
+            jit/target
+          key: cargo-${{ hashFiles('jit/Cargo.lock', 'docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-${{ hashFiles('jit/Cargo.lock', 'docker/Dockerfile') }}-
+            cargo-
+
+      # ccache only, NOT the Ninja build dir: restored objects + git-mtime
+      # restore can ship stale code when overlapping runs save caches out of
+      # order (Documents->media routing was in repo but not in the APK).
+      # ccache is content-addressed, so hits are always correct.
+      - name: Restore native cache (ccache)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ci-cache/ccache
+          key: native-${{ hashFiles('docker/Dockerfile', 'android/native/CMakeLists.txt', 'tools/build_dxvk_android.sh', 'gfx/dxvk_modern/**', 'gfx/dxvk/**', 'gfx/winfg/**', 'gfx/upscale/**', 'gfx/hp_d3d11.cpp', 'android/native/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            native-${{ hashFiles('docker/Dockerfile', 'android/native/CMakeLists.txt', 'tools/build_dxvk_android.sh', 'gfx/dxvk_modern/**', 'gfx/dxvk/**', 'gfx/winfg/**', 'gfx/upscale/**', 'gfx/hp_d3d11.cpp', 'android/native/**') }}-
+            native-
+
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ci-cache/gradle/caches
+            .ci-cache/gradle/wrapper
+            android/.gradle
+          key: gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}-
+            gradle-
+
+      - name: Prepare cache dirs + restore source mtimes from git
+        run: |
+          mkdir -p .ci-cache/ccache .ci-cache/gradle/caches .ci-cache/gradle/wrapper \
+                   work/cargo/registry work/cargo/git jit/target build third_party android/.gradle
+          # Set each tracked file's mtime to its last commit time. Restored
+          # objects/artifacts are newer than unchanged sources (skip) and
+          # older than files changed in the latest commit (rebuild only
+          # those). Without this, checkout mtimes force a full rebuild.
+          python3 - <<'PY'
+          import os, subprocess
+          out = subprocess.run(
+              ["git", "log", "--format=%ct", "--name-only", "--diff-filter=AMR"],
+              capture_output=True, text=True, check=True).stdout
+          seen, ts = {}, None
+          for line in out.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              if line.isdigit():
+                  ts = int(line)
+              elif ts is not None and line not in seen:
+                  seen[line] = ts
+          n = 0
+          for path, t in seen.items():
+              if os.path.isfile(path):
+                  os.utime(path, (t, t)); n += 1
+          print(f"restored mtimes for {n} tracked files")
+          PY
+          du -sh third_party work/cargo jit/target build .ci-cache 2>/dev/null || true
+
+      # Stable signing identity: decode the persistent keystore from repo
+      # secrets so EVERY CI APK has the same signature and installs as an
+      # in-place update over the previous build. Without this each runner
+      # generated a fresh ephemeral key, Android refused the update, and
+      # uninstalling wiped the imported 37 GB game data in Android/data.
+      # Fail loudly instead of ever falling back to an ephemeral key.
+      - name: Restore stable signing keystore from secrets
+        env:
+          SOTTR_KEYSTORE_BASE64: ${{ secrets.SOTTR_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$SOTTR_KEYSTORE_BASE64" ]; then
+            echo "::error::SOTTR_KEYSTORE_BASE64 secret missing — refusing to build with an ephemeral signing key (would break in-place updates)."
+            exit 1
+          fi
+          mkdir -p work
+          printf '%s' "$SOTTR_KEYSTORE_BASE64" | base64 -d > work/release.keystore
+          test -s work/release.keystore
+          echo "Stable signing keystore restored ($(stat -c%s work/release.keystore) bytes)."
+          # Strictly increasing versionCode per CI run -> always an update.
+          echo "SOTTR_VERSION_CODE=$((1000 + ${{ github.run_number }}))" >> "$GITHUB_ENV"
+
+      - name: Build clean-room AOT APK
+        env:
+          # Path inside the build container (repo is mounted at /w).
+          SOTTR_KEYSTORE: /w/work/release.keystore
+          SOTTR_KEYSTORE_TYPE: PKCS12
+          SOTTR_KEYSTORE_PASSWORD: ${{ secrets.SOTTR_KEYSTORE_PASSWORD }}
+          SOTTR_KEY_ALIAS: sottrrecomp
+          SOTTR_KEY_PASSWORD: ${{ secrets.SOTTR_KEY_PASSWORD }}
+        run: |
+          chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/build_dxvk_android.sh tools/fetch_deps.sh
+          ./build.sh --clean
+          ls -lh out/*.apk out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+
+      # dxvk-only-v2 artifact proof, before anything is uploaded: the
+      # ONE game library + the real DXVK 2.7.1 shared libraries in the
+      # APK, libmain19/libvkpreflight ABSENT (a stale dual-era library
+      # or a relabelled dual build fails here), the markers the code
+      # actually logs, DT_NEEDED wiring, no versioned DXVK soname,
+      # Win-FG/upscale, no ZeroFG/RE-INI, AOT-only, and the host COM-ranges test. Signing is the
+      # existing stable-keystore step above + apksigner verify in
+      # tools/build.sh, unchanged. Every grep below is a literal in the
+      # source (no symbol-visibility guesses: CI #120 died on exactly
+      # that, in the now-removed probe). CI green here is build proof
+      # only, never device proof.
+      - name: Verify artifact (dxvk-only-v2 libs, markers, no game files)
+        run: |
+          ls -lh out/
+          APK="$(ls out/ShadowOfTheTombRaider-Android-AOT-*.apk | head -n1)"
+          test -n "$APK" && test -s "$APK"
+          unzip -l "$APK" > /tmp/apk-list.txt
+          grep -E "lib/arm64-v8a/.*\.so" /tmp/apk-list.txt
+          for l in libmain.so libdxvk_dxgi.so libdxvk_d3d11.so libdxvk_d3d10core.so libSDL3.so; do
+            grep -q -F "lib/arm64-v8a/$l" /tmp/apk-list.txt || { echo "::error::missing from APK: $l"; exit 1; }
+          done
+          # DXVK-only: no DXVK-Native game library, no launch probe.
+          ! grep -q -F 'libmain19.so' /tmp/apk-list.txt
+          ! grep -q -F 'libvkpreflight.so' /tmp/apk-list.txt
+          J=android/app/src/main/jniLibs/arm64-v8a
+          strings "$J/libmain.so" > /tmp/libmain.strings
+          unzip -p "$APK" 'classes*.dex' | strings > /tmp/dex.strings
+          # libmain: SOTTR dxvk-only-v2 wiring/COM markers (the strings
+          # in gfx/dxvk_modern + runtime/src/native_call.c) + Win-FG/upscale.
+          grep -m1 -F 'dxvk-only-v2 DXVK 2.7.1' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 DXVK 2.7.1 com-libs=' /tmp/libmain.strings
+          grep -m1 -F '[dxvk] com range %s code' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 FAILED com range registration' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 DXVK 2.7.1 libs-wired=' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 create-device adapter=' /tmp/libmain.strings
+          grep -m1 -F 'SOTTR_DXVK_EXE_PATH' /tmp/libmain.strings
+          grep -m1 -F 'winfg-gipa=1 cache=dxvk271' /tmp/libmain.strings
+          grep -m1 -F 'winfg-v1 Win-FG x2 %s (SOTTR_WINFG=%s) model=3 alpha=0.50 single-flight=1' /tmp/libmain.strings
+          grep -m1 -F 'winfg-v1 ACTIVE first generated frame presented' /tmp/libmain.strings
+          grep -m1 -F 'winfg-v1 summary presents' /tmp/libmain.strings
+          grep -m1 -F 'upscale-v1 mode=%s (SOTTR_UPSCALE=%s) sharpen=%s surface=%s spatial-only=1' /tmp/libmain.strings
+          grep -m1 -F 'upscale-v1 ACTIVE mode=' /tmp/libmain.strings
+          grep -m1 -F 'upscale-v1 GATE FAILED' /tmp/libmain.strings
+          grep -m1 -F 'upscale-v1 summary presents' /tmp/libmain.strings
+          grep -m1 -F 'SOTTR_SURFACE_SIZE' /tmp/libmain.strings
+          # proof-v2: guest _dup2 cannot kill stderr.log, presenter and
+          # present/surface proof always exported, compiler threads not
+          # capped at 2 on a cold cache.
+          grep -m1 -F 'proof-v2 _dup2(%d, %d) refused' /tmp/libmain.strings
+          grep -m1 -F 'proof-v2 first-present hr=' /tmp/libmain.strings
+          grep -m1 -F 'proof-v2 first-ok-present' /tmp/libmain.strings
+          grep -m1 -F 'proof-v2 summary ok=' /tmp/libmain.strings
+          grep -m1 -F 'sparse-proof-v1=present+device+input' /tmp/libmain.strings
+          grep -m1 -F 'proof-v2 surface buffers=' /tmp/libmain.strings
+          grep -m1 -F 'proof-v2 switches async=partial' /tmp/libmain.strings
+          grep -m1 -F 'upstream-default' /tmp/libmain.strings
+          ! grep -qi 'zerofg' /tmp/libmain.strings
+          ! grep -q -F 'FramerateSetting' /tmp/libmain.strings
+          ! grep -q -F 'PCTextureQuality' /tmp/libmain.strings
+          ! grep -q -F 'sottr_config.ini' /tmp/libmain.strings
+          ! grep -rn -E 'FramerateSetting|PCTextureQuality|sottr_config\.ini' android/native gfx --include='*.c' --include='*.cpp'
+          # dxvk-only-v2: actual-driver cache-namespace line + namespaces, driver
+          # open, unsupported-driver factory guard, relaxedBarriers left
+          # at the upstream default (no True line can be written).
+          grep -m1 -F '[driver] dxvk-only-v2 backend=dxvk-2.7.1 driver=%s actual=%s cache-namespace=%s' /tmp/libmain.strings
+          grep -m1 -F '%s/dxvk_cache/%s/dxvk271' /tmp/libmain.strings
+          grep -m1 -F 'bundled-turnip' /tmp/libmain.strings
+          # bundled-turnip-v1: Java extracts the bundled driver from the
+          # APK to private bundled_vk (extractNativeLibs=false made the
+          # dladdr APK-internal path unreachable); native uses the real
+          # extracted path and logs sparse loaded proof.
+          grep -q -F 'lib/arm64-v8a/libvulkan_turnip.so' /tmp/apk-list.txt
+          grep -m1 -F 'SOTTR_BUNDLED_VK_DIR' /tmp/libmain.strings
+          grep -m1 -F 'bundled-turnip-v1 bundled-access=ok' /tmp/libmain.strings
+          grep -m1 -F 'bundled-turnip-v1 loaded=mesa-turnip' /tmp/libmain.strings
+          grep -m1 -F 'custom-%s' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 driver-open=adrenotools' /tmp/libmain.strings
+          grep -m1 -F 'dxvk-only-v2 FAILED CreateDXGIFactory1 backend=dxvk-2.7.1' /tmp/libmain.strings
+          grep -m1 -F 'relaxed-barriers=upstream-default' /tmp/libmain.strings
+          ! grep -q -F 'd3d11.relaxedBarriers = True' /tmp/libmain.strings
+          ! grep -q -F 'dual-dxvk' /tmp/libmain.strings
+          ! grep -q -F 'backend=dxvk-native-1.9' /tmp/libmain.strings
+          ! grep -q -F 'vkpreflight' /tmp/libmain.strings
+          # AOT-only, unchanged: the locked-miss fatal in the runtime.
+          grep -m1 -F 'AOT miss: unharvested guest target' /tmp/libmain.strings
+          grep -m1 -F 'no JIT fallback' /tmp/libmain.strings
+          # Java: always libmain, driver mode only, diagnostic header.
+          grep -m1 -F 'dxvk-only-v2' /tmp/dex.strings
+          grep -m1 -F '[driver] dxvk-only-v2 backend=dxvk-2.7.1 driver=' /tmp/dex.strings
+          grep -m1 -F 'no-native-fallback=1' /tmp/dex.strings
+          grep -m1 -F 'bundled-turnip-v1' /tmp/dex.strings
+          grep -m1 -F 'SOTTR_BUNDLED_VK_DIR' /tmp/dex.strings
+          grep -m1 -F 'bundled_vk' /tmp/dex.strings
+          grep -m1 -F 'lib/arm64-v8a/libvulkan_turnip.so' /tmp/dex.strings
+          grep -m1 -F 'DXVK Backend (selected): dxvk-only-v2 backend=dxvk-2.7.1 (libmain, every driver; no DXVK-Native fallback)' /tmp/dex.strings
+          grep -m1 -F 'aot-compile-v3' /tmp/dex.strings
+          ! grep -q -F 'dual-dxvk' /tmp/dex.strings
+          ! grep -q -F 'vkpreflight' /tmp/dex.strings
+          ! grep -q -F 'main19' /tmp/dex.strings
+          # Real DXVK 2.7.1 libraries, taken from the APK itself.
+          unzip -p "$APK" lib/arm64-v8a/libdxvk_d3d11.so > /tmp/dxvk_d3d11.so
+          unzip -p "$APK" lib/arm64-v8a/libdxvk_dxgi.so > /tmp/dxvk_dxgi.so
+          strings /tmp/dxvk_d3d11.so > /tmp/dxvk_d3d11.strings
+          strings /tmp/dxvk_dxgi.so > /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'dxvk-only-v2 DXVK 2.7.1 (c3dd74b)' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'dxvk-only-v2 DXVK 2.7.1 (c3dd74b)' /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'winfg-gipa=1' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'winfg-gipa=1' /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'upscale-v1 dxvk271 1:1 top-left src=' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'SOTTR_UPSCALE_SRC' /tmp/dxvk_d3d11.strings
+          ! grep -qi 'zerofg' /tmp/dxvk_d3d11.strings
+          ! grep -qi 'zerofg' /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'Found device:' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'dxvk-modern-v3 shared Vulkan device reused call=' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'dxvk-modern-v3 shared Vulkan device created call=' /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'dxvk-only-v2 pipeline-library khr=' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'dxvk-modern-v5 present-alpha=forced-1 swapchain-format=' /tmp/dxvk_d3d11.strings
+          # dxvk-modern-v6: EXT load-store-op-none alias, in BOTH DXVK
+          # libraries (with no probe and no fallback, DXVK itself must
+          # accept an EXT-only driver). CI #120 compiled v6 fine but its
+          # verify died before these greps; they run for real here.
+          grep -m1 -F 'dxvk-modern-v6 load-store-op-none choice=' /tmp/dxvk_d3d11.strings
+          grep -m1 -F 'dxvk-modern-v6 load-store-op-none choice=' /tmp/dxvk_dxgi.strings
+          grep -m1 -F 'SOTTR_DXVK_EXE_PATH' /tmp/dxvk_d3d11.strings
+          ! grep -q -F 'cutscene=missing' /tmp/dxvk_d3d11.strings
+          ! grep -q -F 'cutscene=missing' /tmp/dxvk_dxgi.strings
+          # Linkage: libmain DT_NEEDEDs both DXVK libraries, and no
+          # versioned soname anywhere (a libdxvk_*.so.0 cannot load
+          # from an APK).
+          readelf -d "$J/libmain.so" | grep NEEDED
+          readelf -d "$J/libmain.so" | grep -q 'libdxvk_d3d11.so'
+          readelf -d "$J/libmain.so" | grep -q 'libdxvk_dxgi.so'
+          ! readelf -d /tmp/dxvk_d3d11.so | grep -E 'libdxvk_[a-z0-9]*\.so\.'
+          ! readelf -d /tmp/dxvk_dxgi.so | grep -E 'libdxvk_[a-z0-9]*\.so\.'
+          cc -std=c11 -Wall -Wextra -Werror tests/test_native_ranges.c -o /tmp/test_native_ranges && /tmp/test_native_ranges
+          ! grep -Eiq '\.(exe|tiger)$' /tmp/apk-list.txt
+          echo "dxvk-only-v2 artifact verify PASS (build proof only, device-unproven)"
+
+      # ---- Save caches even if the build failed (if: always()) ----
+      # Per-run unique keys: a cache entry is immutable, so reusing the
+      # restored key could never record new partial progress.
+      # Build runs as root inside Docker; some cache files (cargo/gradle
+      # locks) are root-only 0600 and tar on the runner cannot read them,
+      # which failed the Cargo/Gradle cache saves. Hand ownership back.
+      - name: Fix cache ownership for save
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" .ci-cache build work jit/target third_party android/.gradle 2>/dev/null || true
+
+      - name: Validate third-party deps before caching
+        id: deps-ok
+        if: always()
+        run: |
+          if [ -f third_party/SDL3-3.2.12/CMakeLists.txt ] \
+             && [ -f third_party/dxvk-2.7.1/meson.build ] \
+             && [ -f third_party/dxvk-2.7.1/include/vulkan/include/vulkan/vulkan.h ] \
+             && [ -f third_party/libadrenotools/CMakeLists.txt ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "deps incomplete (fetch failed?) — not caching partial third_party"
+          fi
+
+      - name: Save third-party deps cache
+        if: always() && steps.deps-ok.outputs.ok == 'true' && steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: third_party
+          key: deps-${{ hashFiles('tools/fetch_deps.sh') }}
+
+      - name: Save Cargo cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            work/cargo/registry
+            work/cargo/git
+            jit/target
+          key: cargo-${{ hashFiles('jit/Cargo.lock', 'docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save native cache (ccache)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ci-cache/ccache
+          key: native-${{ hashFiles('docker/Dockerfile', 'android/native/CMakeLists.txt', 'tools/build_dxvk_android.sh', 'gfx/dxvk_modern/**', 'gfx/dxvk/**', 'gfx/winfg/**', 'gfx/upscale/**', 'gfx/hp_d3d11.cpp', 'android/native/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save Gradle cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ci-cache/gradle/caches
+            .ci-cache/gradle/wrapper
+            android/.gradle
+          key: gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload AOT APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-of-the-tomb-raider-android-aot-apk
+          path: |
+            out/ShadowOfTheTombRaider-Android-AOT-*.apk
+            out/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish Clean AOT Release
+        if: github.event.inputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag || 'v1.2.0' }}"
+          APK=$(ls out/ShadowOfTheTombRaider-Android-AOT-*.apk | head -n 1)
+          NOTES="**On-device precompiled AOT only** (no Lazy JIT, no JIT during gameplay; zero copyrighted game files). Bring your own legal PC copy: import your **PC Shadow of the Tomb Raider (DirectX 11)** folder or ZIP/ZIP64 pack, and on first launch your phone precompiles your own \`SOTTR.exe\` to ARM64 (Cranelift) and locks the local cache before the game starts. Graphics via DXVK 2.7.1 (modern-dxvk, DXVK-only). No game files, AOT cache, or saves are included or shared. See CHANGELOG.md for what changed and what is not yet device-proven. https://github.com/Rinto02/shadow-of-the-tomb-raider-android"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — refusing to clobber canonically signed release APK with ephemeral CI key."
+            exit 0
+          else
+            gh release create "$TAG" "$APK" out/SHA256SUMS.txt \
+              --title "Shadow of the Tomb Raider Android — AOT ($TAG)" \
+              --notes "$NOTES"
+          fi
