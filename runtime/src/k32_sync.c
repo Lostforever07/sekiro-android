@@ -1192,6 +1192,7 @@ static void CreateMutexW_(CPU *c)
 {
     wobj_t *o = wobj_alloc(H_MUTEX);
     if (AI(1)) { o->owner = w64_thread_id(); o->rec = 1; }
+    w64_set_last_error(0);
     RET(w64_handle_new(H_MUTEX, o));
 }
 static void ReleaseMutex_(CPU *c)
