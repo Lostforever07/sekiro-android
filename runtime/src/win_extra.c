@@ -1717,6 +1717,8 @@ static const w64_export_t extra_exports[] = {
     { "ADVAPI32.dll", "CryptReleaseContext", CryptReleaseContext_ },
     { "ADVAPI32.dll", "CryptGenRandom", CryptGenRandom_ },
     { "ADVAPI32.dll", "SystemFunction036", RtlGenRandom_ },
+    { "KERNEL32.dll", "SystemFunction036", RtlGenRandom_ },
+    { "cryptbase.dll", "SystemFunction036", RtlGenRandom_ },
     { "bcrypt.dll", "BCryptGenRandom", BCryptGenRandom_ },
     { "ole32.dll", "CoInitialize", CoInitialize_ }, { "ole32.dll", "CoUninitialize", CoUninitialize_ },
     { "ole32.dll", "CoTaskMemAlloc", CoTaskMemAlloc_ }, { "ole32.dll", "CoTaskMemFree", CoTaskMemFree_ },

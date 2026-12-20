@@ -179,6 +179,14 @@ uint64_t w64_module_export(w64_module_t *m, const char *name)
             if (!r) { idx = u16(ords + 2 * mid); break; }
             if (r < 0) lo = mid + 1; else hi = mid;
         }
+        if (idx == 0xFFFFFFFFu) {
+            for (uint32_t i = 0; i < nname; i++) {
+                if (!strcmp((const char *)(uintptr_t)(m->base + u32(names + 4 * i)), name)) {
+                    idx = u16(ords + 2 * i);
+                    break;
+                }
+            }
+        }
     }
     if (idx >= nfun) return 0;
     uint32_t rva = u32(funcs + 4 * idx);
