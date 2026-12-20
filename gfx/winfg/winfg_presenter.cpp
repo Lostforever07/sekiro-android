@@ -41,7 +41,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <vulkan/vulkan.h>
 #include <android/log.h>
-#include "framegen.hpp"
+#include "zerofg/zerofg.h"
 #include "../upscale/fsr1_constants.h"
 #include "../upscale/upscale_shaders.hpp"
 
@@ -82,16 +82,21 @@ std::atomic<int> g_state{0};
 
 int g_enabled = -1;      // Win-FG requested
 int g_upscale = -1;      // 0 off, 1 SGSR1, 2 FSR1
-bool fg_enabled() {
-  if (g_enabled < 0) {
+int fg_mult() {
+  static int v = []() {
     const char* e = std::getenv("SOTTR_WINFG");
-    g_enabled = (e && std::atoi(e) == 2) ? 1 : 0;
-    if (g_enabled) g_state.store(1);
-    WLOG("winfg-v1 Win-FG x2 %s (SOTTR_WINFG=%s) model=3 alpha=0.50 single-flight=1",
-         g_enabled ? "requested" : "off", (e && *e) ? e : "<unset>");
-  }
-  return g_enabled != 0;
+    int m = e ? std::atoi(e) : 0;
+    if (m >= 4) m = 4;
+    else if (m == 3) m = 3;
+    else if (m >= 2) m = 2;
+    else m = 0;
+    WLOG("zerofg-1.3.0 %s (SOTTR_WINFG=%s mult=x%d) backend=auto->compat",
+         m >= 2 ? "ENABLED" : "OFF", e ? e : "<unset>", m);
+    return m;
+  }();
+  return v;
 }
+bool fg_enabled() { return fg_mult() >= 2; }
 int upscale_mode() {
   if (g_upscale < 0) {
     const char* e = std::getenv("SOTTR_UPSCALE");
@@ -192,7 +197,8 @@ struct State {
   VkImageUsageFlags swap_usage = 0;
   bool up_src_logged = false;
 
-  std::unique_ptr<winfg::FrameGen> fg;
+  std::unique_ptr<zerofg::Interpolator> fg;
+  zerofg::Capabilities zfg_caps{};
   winfg::InstanceDispatch idisp;
   winfg::DeviceDispatch ddisp;
   bool fg_tried = false;
@@ -415,8 +421,8 @@ bool make_owned() {
             "history"))
       return false;
   if (!g.gen && !make_image(VK_FORMAT_R8G8B8A8_UNORM,
-          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-              VK_IMAGE_USAGE_SAMPLED_BIT,
+          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT) | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
           work_extent(), &g.gen, &g.gen_mem, &g.gen_view, "generated"))
     return false;
   WLOG("owned images ready %ux%u swapchain format %d, generated RGBA8",
@@ -583,28 +589,49 @@ bool ensure_fg(VkQueue queue) {
       disable_fg("engine dispatch unresolved");
       return false;
     }
-    auto fg = std::make_unique<winfg::FrameGen>();
-    winfg::Config cfg;
-    cfg.enabled = true;
-    cfg.model = 3;
-    cfg.multiplier = 2;
-    cfg.perfPreset = 1;   // Balanced: flow at 1/4 res (upstream default)
-    fg->configure(cfg);
-    if (!fg->init(&g.ddisp, &g.idisp, g.phys, g.device, g.pool_family, queue)) {
-      disable_fg("Win-FG engine init failed");
+    auto try_create = [&](zerofg::Backend be) -> std::unique_ptr<zerofg::Interpolator> {
+      zerofg::CreateInfo ci{};
+      ci.vulkan.instance = g.instance;
+      ci.vulkan.physical_device = g.phys;
+      ci.vulkan.device = g.device;
+      ci.vulkan.get_instance_proc_addr = g.real_gipa;
+      ci.mode = zerofg::Mode::kReallyZero;
+      ci.backend = be;
+      ci.frame_context_count = 5;
+      ci.capabilities = g.zfg_caps;
+      zerofg::Status st = zerofg::Status::kSuccess;
+      auto inst = zerofg::Interpolator::Create(ci, &st);
+      if (!inst || st != zerofg::Status::kSuccess) return nullptr;
+      st = inst->Resize(work_extent().width, work_extent().height,
+                        g.format, VK_FORMAT_R8G8B8A8_UNORM);
+      if (st != zerofg::Status::kSuccess) return nullptr;
+      return inst;
+    };
+    g.fg = try_create(zerofg::Backend::kAuto);
+    const char* be_name = "auto";
+    if (!g.fg) {
+      g.fg = try_create(zerofg::Backend::kCompat);
+      be_name = "compat";
+    }
+    if (!g.fg) {
+      disable_fg("ZeroFG 1.3.0 init/resize failed");
       return false;
     }
-    g.fg = std::move(fg);
+    g.fg_extent = work_extent();
+    WLOG("zerofg-1.3.0 ready %ux%u format %d x%d backend=%s",
+         g.fg_extent.width, g.fg_extent.height, int(g.format), fg_mult(), be_name);
+    return true;
   }
-  if (!g.fg->onResize(work_extent(), g.format)) {
-    WLOG("Win-FG onResize %ux%u failed", work_extent().width, work_extent().height);
-    disable_fg("Win-FG onResize failed");
+  if (g.fg->Resize(work_extent().width, work_extent().height,
+                   g.format, VK_FORMAT_R8G8B8A8_UNORM) != zerofg::Status::kSuccess) {
+    WLOG("ZeroFG Resize %ux%u failed", work_extent().width, work_extent().height);
+    disable_fg("ZeroFG Resize failed");
     g.fg.reset();
     return false;
   }
   g.fg_extent = work_extent();
-  WLOG("winfg-v1 ready %ux%u format %d x2 model=3 perf=balanced",
-       g.fg_extent.width, g.fg_extent.height, int(g.format));
+  WLOG("zerofg-1.3.0 resized %ux%u format %d x%d",
+       g.fg_extent.width, g.fg_extent.height, int(g.format), fg_mult());
   return true;
 }
 
@@ -1185,7 +1212,40 @@ VkResult VKAPI_CALL wrap_CreateDevice(VkPhysicalDevice phys,
       g.device_queue_families[*out].push_back(ci->pQueueCreateInfos[i].queueFamilyIndex);
     g.device_owner = owner;
     if (instance_live(owner)) g.instance = owner;
-    WLOG("device captured (%zu live instances)", g.instance_api.size());
+    g.zfg_caps = zerofg::Capabilities{};
+    g.zfg_caps.effective_api_version = VK_API_VERSION_1_3;
+    if (auto gpdp = real_fn<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties", owner)) {
+      VkPhysicalDeviceProperties props{};
+      gpdp(phys, &props);
+      if (props.apiVersion < g.zfg_caps.effective_api_version)
+        g.zfg_caps.effective_api_version = props.apiVersion;
+    }
+    if (ci && ci->pEnabledFeatures) {
+      g.zfg_caps.shader_storage_image_extended_formats_enabled =
+          ci->pEnabledFeatures->shaderStorageImageExtendedFormats != VK_FALSE;
+    }
+    for (const VkBaseInStructure* p = ci ? reinterpret_cast<const VkBaseInStructure*>(ci->pNext) : nullptr;
+         p; p = p->pNext) {
+      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+        auto* f2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(p);
+        if (f2->features.shaderStorageImageExtendedFormats)
+          g.zfg_caps.shader_storage_image_extended_formats_enabled = true;
+      } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+        auto* v13 = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(p);
+        if (v13->synchronization2) g.zfg_caps.synchronization2_enabled = true;
+      } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
+        auto* s2 = reinterpret_cast<const VkPhysicalDeviceSynchronization2Features*>(p);
+        if (s2->synchronization2) g.zfg_caps.synchronization2_enabled = true;
+      } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+        auto* v12 = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(p);
+        if (v12->shaderFloat16) g.zfg_caps.shader_float16_enabled = true;
+      }
+    }
+    WLOG("device captured (%zu live instances) zfg api=0x%x sync2=%d extfmt=%d fp16=%d",
+         g.instance_api.size(), g.zfg_caps.effective_api_version,
+         g.zfg_caps.synchronization2_enabled ? 1 : 0,
+         g.zfg_caps.shader_storage_image_extended_formats_enabled ? 1 : 0,
+         g.zfg_caps.shader_float16_enabled ? 1 : 0);
   }
   return r;
 }
@@ -1694,11 +1754,28 @@ VkResult VKAPI_CALL wrap_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* 
     barrier(cmd, g.gen, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
             VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    // alpha 0.5: the generated frame is presented one half interval
-    // before the real one, so it should depict the temporal midpoint.
-    gen_ok = g.fg->record(cmd, g.hist_view[prev_slot], g.hist_view[cur_slot],
-                          g.gen_view, 0.5f, 0);
-    if (!gen_ok) disable_fg("Win-FG record failed");
+    zerofg::Image z_prev{}, z_cur{}, z_out{};
+    z_prev.image = g.hist[prev_slot]; z_prev.view = g.hist_view[prev_slot];
+    z_prev.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    z_prev.format = g.format; z_prev.width = g.fg_extent.width; z_prev.height = g.fg_extent.height;
+    z_prev.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    z_prev.sequence = g.seq > 0 ? g.seq : 1;
+
+    z_cur.image = g.hist[cur_slot]; z_cur.view = g.hist_view[cur_slot];
+    z_cur.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    z_cur.format = g.format; z_cur.width = g.fg_extent.width; z_cur.height = g.fg_extent.height;
+    z_cur.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    z_cur.sequence = g.seq + 1;
+
+    z_out.image = g.gen; z_out.view = g.gen_view;
+    z_out.layout = VK_IMAGE_LAYOUT_GENERAL;
+    z_out.format = VK_FORMAT_R8G8B8A8_UNORM; z_out.width = g.fg_extent.width; z_out.height = g.fg_extent.height;
+    z_out.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+    zerofg::Status zst = g.fg->Interpolate(cmd, uint32_t(g.seq % 5), z_prev, z_cur, 0.5f, z_out);
+    gen_ok = (zst == zerofg::Status::kSuccess);
+    if (!gen_ok) disable_fg("ZeroFG Interpolate failed");
     if (upscale_on()) {
       // Generated frame upscaled internal -> panel (real content when
       // the engine failed: an acquired spare never goes back garbage).

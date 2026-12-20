@@ -63,10 +63,12 @@ public class Launcher extends Activity {
     static final String PREF_AA = "aa_mode";       // off | smaa | taa, default taa
     static final String PREF_MOTION_BLUR = "motion_blur"; // default off
     static final String PREF_DOF = "depth_of_field";      // default off
-    static final String PREF_WINFG = "winfg_x2";   // Win-FG x2, default off
+    static final String PREF_WINFG = "winfg_x2";   // legacy bool
+    static final String PREF_FG_MULT = "zerofg_mult"; // "0", "2", "3", "4"
     static final String PREF_UPSCALE = "upscale_mode"; // off | sgsr1 | fsr1, default off
     static final String PREF_SHARPEN = "upscale_sharpen"; // low | default | high
     static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
+    static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_LANG = "game_lang";   // game (unset) | Steam spelling
     static final String PREF_GFX_REAL_V1 = "gfx_real_v1";
     // 12 SOTTR Steam languages (exact spellings; no Dutch/Japanese).
@@ -1748,12 +1750,26 @@ addChipRow(gfxPage, "Frame Rate Target",
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_SHARPEN, val).apply();
                     updateSettingButtons();
                 });
-        addChipRow(gfxPage, "Mip LOD Bias",
-                new String[]{"0.0", "+0.5", "+1.0", "+1.5", "+2.0", "+3.0"},
-                new String[]{"0.0", "0.5", "1.0", "1.5", "2.0", "3.0"},
-                () -> getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MIP_LOD_BIAS, "0.0"),
+        addChipRow(gfxPage, "Texture Quality",
+                new String[]{"Ultra Low", "Low", "Medium", "High"},
+                new String[]{"ultralow", "low", "medium", "high"},
+                () -> {
+                    android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    String q = p.getString(PREF_TEX_QUAL, "");
+                    if ("ultralow".equals(q) || "low".equals(q) || "medium".equals(q) || "high".equals(q)) return q;
+                    String pr = p.getString(PREF_PRESET, defaultPreset());
+                    if ("high".equals(pr)) return "high";
+                    if ("balanced".equals(pr)) return "medium";
+                    return "low";
+                },
                 val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MIP_LOD_BIAS, val).apply();
+                    String bias = "ultralow".equals(val) ? "2.0" : "low".equals(val) ? "1.0" : "0.0";
+                    boolean lowTex = "ultralow".equals(val) || "low".equals(val);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_TEX_QUAL, val)
+                            .putString(PREF_MIP_LOD_BIAS, bias)
+                            .putBoolean("gfx_tex_low", lowTex)
+                            .apply();
                     updateSettingButtons();
                 });
         FrameLayout graphics = innerScreen(SCREEN_GRAPHICS, gfxPage, screenH, "GRAPHICS");
@@ -1783,7 +1799,6 @@ addChipRow(gfxPage, "Frame Rate Target",
             {"WATER QUALITY",   "gfx_water_low", "inv",   "0"},
             {"SKIN / SHADERS",  "gfx_shade_low", "inv",   "0"},
             {"FAR DETAIL",      "gfx_lod_low",   "inv",   "0"},
-            {"TEXTURES",        "gfx_tex_low",   "inv",   "0"},
         };
         final Button[] fxBtns = new Button[fxDefs.length];
         final Runnable refreshFx = () -> {
@@ -1912,10 +1927,26 @@ addChipRow(gfxPage, "Frame Rate Target",
         // ---- PERFORMANCE: Frame Gen, Vulkan Driver, CPU/Shader Tweaks, HUD ----
         LinearLayout perfPage = new LinearLayout(this);
         perfPage.setOrientation(LinearLayout.VERTICAL);
+        addChipRow(perfPage, "Frame Generation (ZeroFG)",
+                new String[]{"Off", "x2", "x3", "x4"},
+                new String[]{"0", "2", "3", "4"},
+                () -> {
+                    android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    String mVal = p.getString(PREF_FG_MULT, "");
+                    if ("0".equals(mVal) || "2".equals(mVal) || "3".equals(mVal) || "4".equals(mVal)) return mVal;
+                    return p.getBoolean(PREF_WINFG, false) ? "2" : "0";
+                },
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_FG_MULT, val)
+                            .putBoolean(PREF_WINFG, !"0".equals(val))
+                            .apply();
+                    updateSettingButtons();
+                });
         addTwoColGrid(perfPage, SCREEN_PERFORMANCE, new RowButton[]{
-                winfgBtn, hudBtn,
-                perfAsyncBtn, perfAffinityBtn,
-                perfLatencyBtn, perfCacheBtn
+            hudBtn, perfAsyncBtn,
+            perfAffinityBtn, perfLatencyBtn,
+            perfCacheBtn
         });
         perfPage.addView(sectionLabel(R.string.sec_vulkan));
         registerRow(SCREEN_PERFORMANCE, drvBtn);

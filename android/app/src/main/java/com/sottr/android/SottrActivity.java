@@ -754,6 +754,8 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_GFX_PRESET", preset);
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
+        String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "");
+        nativeSetenv("W64_GFX_TEX_QUAL", texQual != null ? texQual : "");
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         /* gfx-real-v1/winfg-v1/upscale-v1: always explicit on or off, so
          * a stale env can never enable a path. Language is the one
@@ -774,7 +776,8 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_AA_MODE", aa);
         nativeSetenv("W64_MOTION_BLUR", motionBlur ? "1" : "0");
         nativeSetenv("W64_DOF", dof ? "1" : "0");
-        nativeSetenv("SOTTR_WINFG", winfg ? "2" : "0");
+        String fgMult = prefs.getString(Launcher.PREF_FG_MULT, winfg ? "2" : "0");
+        nativeSetenv("SOTTR_WINFG", (fgMult != null && !fgMult.isEmpty()) ? fgMult : (winfg ? "2" : "0"));
         android.content.SharedPreferences sekiroPrefs = getSharedPreferences("sottr_prefs", MODE_PRIVATE);
         nativeSetenv("W64_GFX_LIGHT_LOW", sekiroPrefs.getBoolean("gfx_light_low", false) ? "1" : "0");
         nativeSetenv("W64_GFX_FX_LOW", sekiroPrefs.getBoolean("gfx_fx_low", false) ? "1" : "0");

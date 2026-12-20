@@ -58,6 +58,10 @@ if [ "$ACTUAL" != "$DXVK_COMMIT" ]; then
 fi
 # Pristine pinned tree every build (cached third_party trap).
 git -C "$SRC" checkout -q -- .
+if [ -f "tools/patches/dxvk-binsem-2.7.1.patch" ]; then
+    echo "Applying Turnip binsem patch..."
+    git -C "$SRC" apply --ignore-whitespace "$(pwd)/tools/patches/dxvk-binsem-2.7.1.patch"
+fi
 rm -rf "$SRC/src/wsi/android" "$SRC/build-android-arm64" \
        "$SRC/src/util/sottr_dxvk_host.h" "$SRC/src/util/sottr_dxvk_host.cpp"
 

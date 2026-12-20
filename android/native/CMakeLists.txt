@@ -67,11 +67,17 @@ function(sottr_game_library name)
   set_target_properties(${name} PROPERTIES LINKER_LANGUAGE CXX)
 endfunction()
 
+set(ZEROFG_PREBUILT_SHADERS "ON" CACHE STRING "" FORCE)
+if(EXISTS "${CMAKE_SYSROOT}/usr/include/vulkan/vulkan.h")
+  set(ZEROFG_VULKAN_HEADERS_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
+endif()
+add_subdirectory(${ROOT}/gfx/zerofg ${CMAKE_BINARY_DIR}/zerofg)
+
 sottr_game_library(main ${ROOT}/gfx/dxvk_modern/hp_platform.cpp
-    ${ROOT}/gfx/winfg/winfg_presenter.cpp ${ROOT}/gfx/winfg/framegen.cpp
+    ${ROOT}/gfx/winfg/winfg_presenter.cpp
     ${ROOT}/gfx/upscale/fsr1_constants.cpp)
 target_include_directories(main PRIVATE ${ROOT}/gfx/dxvk_modern
     ${DXVK271_SOURCE}/include ${DXVK271_SOURCE}/include/native
     ${DXVK271_SOURCE}/include/native/windows ${DXVK271_SOURCE}/include/native/directx)
 target_compile_definitions(main PRIVATE NOMINMAX VK_USE_PLATFORM_ANDROID_KHR)
-target_link_libraries(main PRIVATE dxvk_d3d11 dxvk_dxgi)
+target_link_libraries(main PRIVATE dxvk_d3d11 dxvk_dxgi zerofg::zerofg)

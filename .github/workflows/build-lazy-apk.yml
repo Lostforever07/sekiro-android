@@ -259,7 +259,7 @@ jobs:
           grep -m1 -F 'dxvk-only-v2 create-device adapter=' /tmp/libmain.strings
           grep -m1 -F 'SOTTR_DXVK_EXE_PATH' /tmp/libmain.strings
           grep -m1 -F 'winfg-gipa=1 cache=dxvk271' /tmp/libmain.strings
-          grep -m1 -F 'winfg-v1 Win-FG x2 %s (SOTTR_WINFG=%s) model=3 alpha=0.50 single-flight=1' /tmp/libmain.strings
+          grep -m1 -F 'zerofg-1.3.0 %s (SOTTR_WINFG=%s mult=x%d) backend=auto->compat' /tmp/libmain.strings
           grep -m1 -F 'winfg-v1 ACTIVE first generated frame presented' /tmp/libmain.strings
           grep -m1 -F 'winfg-v1 summary presents' /tmp/libmain.strings
           grep -m1 -F 'upscale-v1 mode=%s (SOTTR_UPSCALE=%s) sharpen=%s surface=%s spatial-only=1' /tmp/libmain.strings
@@ -278,7 +278,6 @@ jobs:
           grep -m1 -F 'proof-v2 surface buffers=' /tmp/libmain.strings
           grep -m1 -F 'proof-v2 switches async=partial' /tmp/libmain.strings
           grep -m1 -F 'upstream-default' /tmp/libmain.strings
-          ! grep -qi 'zerofg' /tmp/libmain.strings
           ! grep -q -F 'FramerateSetting' /tmp/libmain.strings
           ! grep -q -F 'PCTextureQuality' /tmp/libmain.strings
           ! grep -q -F 'sottr_config.ini' /tmp/libmain.strings

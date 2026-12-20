@@ -895,6 +895,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                   vk_mode, vk_actual, dxvk_ns);
     int is_panvk = (sottrGetVulkanDriverSummary() && strcasestr(sottrGetVulkanDriverSummary(), "panvk"))
                 || (sottrGetDetectedGpu() && strcasestr(sottrGetDetectedGpu(), "panvk"));
+    {
+        const char *vk_sum = sottrGetVulkanDriverSummary();
+        if (vk_sum && (strcasestr(vk_sum, "turnip") || strcasestr(vk_sum, "freedreno"))) {
+            setenv("DXVK_DISABLE_TIMELINE_SEMAPHORES", "1", 0);
+            w64_log_error("[dxvk] Turnip active (%s): DXVK_DISABLE_TIMELINE_SEMAPHORES=1 (binsem)", vk_sum);
+        }
+    }
     if (is_panvk) {
         setenv("SOTTR_PANVK", "1", 1);
         w64_log("[diag] PanVK detected: capping VRAM budget to 1536 MiB, (no dxvk.maxChunkSize option in 2.7.1)");
@@ -1033,6 +1040,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *e_mb  = getenv("W64_MOTION_BLUR");
             const char *e_dof = getenv("W64_DOF");
             const char *q_tex = (e_tex && *e_tex == '1') ? "LOW" : base;
+            const char *e_tq = getenv("W64_GFX_TEX_QUAL");
+            if (e_tq && *e_tq) {
+                if (strcmp(e_tq, "high") == 0) q_tex = "HIGH";
+                else if (strcmp(e_tq, "medium") == 0) q_tex = "MEDIUM";
+                else q_tex = "LOW";
+            }
             const char *q_shd = (e_shd && *e_shd == '1') ? "LOW" : base;
             const char *q_ao  = (e_ao  && *e_ao  == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
             const char *q_vol = (e_vol && *e_vol == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
