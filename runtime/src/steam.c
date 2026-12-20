@@ -816,6 +816,10 @@ static void SteamClient_(CPU *c) { make_iface(c, "SteamClient017"); }
 static void SteamUserStats_(CPU *c) { make_iface(c, "STEAMUSERSTATS_INTERFACE_VERSION011"); }
 static void SteamMatchmaking_(CPU *c) { make_iface(c, "SteamMatchMaking009"); }
 static void SteamNetworking_(CPU *c) { make_iface(c, "SteamNetworking005"); }
+static void SteamApps_(CPU *c) { make_iface(c, "STEAMAPPS_INTERFACE_VERSION008"); }
+static void SteamFriends_(CPU *c) { make_iface(c, "SteamFriends015"); }
+static void SteamUser_(CPU *c) { make_iface(c, "SteamUser019"); }
+static void SteamUtils_(CPU *c) { make_iface(c, "SteamUtils009"); }
 static void SteamInternal_CreateInterface_(CPU *c) { make_iface(c, A(0) ? AS(0) : "SteamClient021"); }
 static void SteamInternal_FindOrCreateUserInterface_(CPU *c) { make_iface(c, A(1) ? AS(1) : "?"); }
 static void SteamInternal_FindOrCreateGameServerInterface_(CPU *c) { RET(0); }
@@ -841,6 +845,10 @@ static const w64_export_t steam_exports[] = {
     { "steam_api64.dll", "SteamUserStats", SteamUserStats_ },
     { "steam_api64.dll", "SteamMatchmaking", SteamMatchmaking_ },
     { "steam_api64.dll", "SteamNetworking", SteamNetworking_ },
+    { "steam_api64.dll", "SteamApps", SteamApps_ },
+    { "steam_api64.dll", "SteamFriends", SteamFriends_ },
+    { "steam_api64.dll", "SteamUser", SteamUser_ },
+    { "steam_api64.dll", "SteamUtils", SteamUtils_ },
     { "steam_api64.dll", "SteamAPI_RunCallbacks", SteamAPI_RunCallbacks_ },
     { "steam_api64.dll", "Steam_RunCallbacks", SteamAPI_RunCallbacks_ },
     { "steam_api64.dll", "Steam_RegisterInterfaceFuncs", SteamAPI_NoOp_ },

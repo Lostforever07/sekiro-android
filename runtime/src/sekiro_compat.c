@@ -194,6 +194,7 @@ static const w64_export_t sekiro_compat_exports[] = {
     { "WINMM.dll", "waveOutWrite", sek_ret_mmsys_notsupp_ },
 
     /* WLDAP32 (offline stubs) */
+    { "WLDAP32.dll", "#22", sek_ret_ldap_down_ },
     { "WLDAP32.dll", "#26", sek_ret_ldap_down_ },
     { "WLDAP32.dll", "#27", sek_ret_ldap_down_ },
     { "WLDAP32.dll", "#30", sek_ret_ldap_down_ },
@@ -215,6 +216,7 @@ static const w64_export_t sekiro_compat_exports[] = {
     { "WS2_32.dll", "#55", sek_ret0_ },
     { "WS2_32.dll", "#56", sek_ret0_ },
     { "WSOCK32.dll", "#103", sek_ret0_ },
+    { "WSOCK32.dll", "#108", sek_ret0_ },
 
     { 0 }
 };
