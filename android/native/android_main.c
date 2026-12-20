@@ -852,8 +852,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         if (lf) { fputs("===== launch =====\n", lf); fclose(lf); }
     }
     setenv("W64_LOGFILE", logp, 0);
-    setenv("W64_LOG", "1", 0);
-    { extern void w64_log_set_force(int); w64_log_set_force(1); }
+    /* Keep runtime logging errors-only by default (saves CPU/IO); opt in via W64_LOG=1 */
     w64_log_error("[input] hw-pad-xinput-only-v2 keyboard-mirror=0 gamepad-back-esc=0 trigger-fallback=android-key+axis sdl-axis=kept touch-nav=kept");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
@@ -941,14 +940,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * the slow/black first boot; upstream default uses the
              * cores the process is allowed), async off = 1;
              * cache is Mesa size only, in the env above. */
+            const char *fg_env = getenv("SOTTR_WINFG");
+            int fg_on = (fg_env && atoi(fg_env) > 0);
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
-                "dxgi.maxFrameLatency = %d\n",
-                (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2); /* latency switch: 1 at 30 = tighter pacing */
-            if (!perf_on("W64_PERF_ASYNC"))
-                fprintf(cf, "dxvk.numCompilerThreads = 1\n");
+                "d3d11.cachedDynamicBuffers = True\n"
+                "dxgi.maxFrameLatency = %d\n"
+                "dxvk.numCompilerThreads = %d\n",
+                (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2,
+                perf_on("W64_PERF_ASYNC") ? 3 : 1);
+            if (!fg_on)
+                fprintf(cf, "dxgi.syncInterval = 0\n");
             {
                 const char *mb = getenv("W64_MIP_LOD_BIAS");
                 if (mb && *mb && strcmp(mb, "0.0") != 0 && strcmp(mb, "0") != 0)
@@ -960,9 +964,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             if (is_panvk) {
                 fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
             } else if (low_ram0) {
-                /* <=8 GB devices: the 2048 MiB DXGI VRAM cap stays;
-                 * the old 32 MiB chunk line has no 2.7.1 option. */
-                fprintf(cf, "dxgi.maxDeviceMemory = 2048\n");
+                /* <=8 GB devices: cap DXGI VRAM at 1536 MiB to protect LMK headroom */
+                fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -1016,6 +1019,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *e_vol = getenv("W64_GFX_VOL_OFF");
             const char *e_ssr = getenv("W64_GFX_SSR_OFF");
             const char *e_lod = getenv("W64_GFX_LOD_LOW");
+            const char *e_lgt = getenv("W64_GFX_LIGHT_LOW");
+            const char *e_fx  = getenv("W64_GFX_FX_LOW");
+            const char *e_wat = getenv("W64_GFX_WATER_LOW");
+            const char *e_sha = getenv("W64_GFX_SHADE_LOW");
             const char *e_aa  = getenv("W64_AA");
             const char *e_mb  = getenv("W64_MOTION_BLUR");
             const char *e_dof = getenv("W64_DOF");
@@ -1024,10 +1031,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *q_ao  = (e_ao  && *e_ao  == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
             const char *q_vol = (e_vol && *e_vol == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
             const char *q_ref = (e_ssr && *e_ssr == '1') ? "LOW" : base;
-            const char *q_fx  = (e_lod && *e_lod == '1') ? "LOW" : base;
+            const char *q_lod = (e_lod && *e_lod == '1') ? "LOW" : base;
+            const char *q_lgt = (e_lgt && *e_lgt == '1') ? "LOW" : base;
+            const char *q_fx  = (e_fx  && *e_fx  == '1') ? "LOW" : base;
+            const char *q_wat = (e_wat && *e_wat == '1') ? "LOW" : base;
+            const char *q_sha = (e_sha && *e_sha == '1') ? "LOW" : base;
             const char *q_aa  = (e_aa  && strcmp(e_aa, "off") == 0) ? "DISABLE" : "ENABLE";
             const char *q_mb  = (e_mb  && *e_mb  == '1') ? "MEDIUM" : "DISABLE";
             const char *q_dof = (e_dof && *e_dof == '1') ? "MEDIUM" : "DISABLE";
+            /* Standard 16:9 dimensions so Sekiro CSWindow accepts GraphicsConfig.xml cleanly */
+            int rw = 1280, rh = 720;
+            if (g_sw <= 680) { rw = 640; rh = 360; }
+            else if (g_sw <= 880) { rw = 854; rh = 480; }
+            else if (g_sw <= 1040) { rw = 960; rh = 540; }
             char xml[2048];
             int n = snprintf(xml, sizeof xml,
                 "<?xml version=\"1.0\" encoding=\"UTF-16\" ?>\r\n"
@@ -1049,12 +1065,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "<EffectsQuality>%s</EffectsQuality>\r\n"
                 "<ReflectionQuality>%s</ReflectionQuality>\r\n"
                 "<WaterSurfaceQuality>%s</WaterSurfaceQuality>\r\n"
-                "<ShaderQuality>%s</ShaderQuality>\r\n"
+                "<ShadeQuality>%s</ShadeQuality>\r\n"
                 "<VolumetricEffectQuality>%s</VolumetricEffectQuality>\r\n"
+                "<LodQuality>%s</LodQuality>\r\n"
                 "</config>\r\n",
-                g_sw, g_sh, g_sw, g_sh,
+                rw, rh, rw, rh,
                 q_tex, q_aa, q_ao, q_dof, q_mb,
-                q_shd, q_fx, q_fx, q_ref, q_ref, q_fx, q_vol);
+                q_shd, q_lgt, q_fx, q_ref, q_wat, q_sha, q_vol, q_lod);
             if (n > 0 && n < (int)sizeof xml) {
                 char gp[1280];
                 snprintf(gp, sizeof gp, "%s/GraphicsConfig.xml", sd);
@@ -1067,8 +1084,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                         fwrite(u16, 1, 2, gf);
                     }
                     fclose(gf);
-                    w64_log_error("[sekiro] GraphicsConfig.xml written (%dx%d preset=%s tex=%s shadow=%s ssao=%s vol=%s fx=%s)",
-                        g_sw, g_sh, preset, q_tex, q_shd, q_ao, q_vol, q_fx);
+                    w64_log_error("[sekiro] GraphicsConfig.xml written (%dx%d preset=%s tex=%s shadow=%s ssao=%s vol=%s fx=%s lod=%s)",
+                        rw, rh, preset, q_tex, q_shd, q_ao, q_vol, q_fx, q_lod);
                 }
             }
         }

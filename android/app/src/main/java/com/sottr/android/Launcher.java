@@ -124,7 +124,7 @@ public class Launcher extends Activity {
     }
     static String touchLayout(SharedPreferences p) {
         try {
-            return normalizeTouchLayout(p.getString(PREF_TOUCH_LAYOUT, TOUCH_LAYOUT_CLASSIC));
+            return TOUCH_LAYOUT_CLASSIC;
         } catch (Exception e) {
             return TOUCH_LAYOUT_CLASSIC; // wrong-typed pref: default, never crash
         }
@@ -1361,7 +1361,8 @@ public class Launcher extends Activity {
         if (footer != null) {
             footer.showChange = screen == SCREEN_GRAPHICS || screen == SCREEN_EFFECTS
                     || screen == SCREEN_PERFORMANCE || screen == SCREEN_CONTROLS;
-            footer.showTouchBack = screen != SCREEN_HOME;
+            footer.showTouchBack = false;
+            footer.setVisibility(View.GONE);
             footer.setContentDescription(footer.showTouchBack
                     ? getString(R.string.launcher_back) : null);
             footer.invalidate();
@@ -1767,25 +1768,141 @@ public class Launcher extends Activity {
         screenRoots[SCREEN_GRAPHICS] = graphics;
         place(root, graphics, 0, 0, screenW, screenH);
 
-        // ---- EFFECTS: Dedicated screen, all visual effects in one clean 2-column grid ----
+        // ---- EFFECTS: 3-column solid gold (ON) / dark charcoal (OFF) real Sekiro engine switches ----
         LinearLayout fxPage = new LinearLayout(this);
         fxPage.setOrientation(LinearLayout.VERTICAL);
-        addChipRow(fxPage, "Anti-Aliasing",
-                new String[]{"Off", "SMAA", "TAA"},
-                new String[]{"off", "smaa", "taa"},
-                () -> aaMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_AA, val).apply();
-                    updateSettingButtons();
-                });
-        addTwoColGrid(fxPage, SCREEN_EFFECTS, new RowButton[]{
-                motionBlurBtn, dofBtn,
-                gfxTexBtn, gfxShadowBtn,
-                gfxContactBtn, gfxAoBtn,
-                gfxAnisoBtn, gfxCasBtn,
-                gfxVolBtn, gfxTessBtn,
-                gfxSsrBtn, gfxLodBtn
+        TextView fxSub = uiText(22, CREAM_DIM);
+        fxSub.setText("REAL SEKIRO ENGINE SETTINGS  -  GOLD = ON / HIGH   CHARCOAL = OFF / LIGHTER");
+        LinearLayout.LayoutParams fxSubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fxSubLp.bottomMargin = u(16);
+        fxPage.addView(fxSub, fxSubLp);
+
+        final String[][] fxDefs = new String[][]{
+            {"ANTI-ALIASING",   "aa_str",        "off",   "1"},
+            {"SSAO",            "gfx_ao_off",    "inv",   "0"},
+            {"LIGHT SCATTER",   "gfx_vol_off",   "inv",   "0"},
+            {"LENS EFFECTS",    "gfx_dof",       "dir",   "0"},
+            {"MOTION BLUR",     "gfx_motion_blur","dir",  "0"},
+            {"SHADOWS",         "gfx_shadow_low","inv",   "0"},
+            {"DYNAMIC LIGHTS",  "gfx_light_low", "inv",   "0"},
+            {"MAP EFFECTS",     "gfx_fx_low",    "inv",   "0"},
+            {"REFLECTIONS",     "gfx_ssr_off",   "inv",   "0"},
+            {"WATER QUALITY",   "gfx_water_low", "inv",   "0"},
+            {"SKIN / SHADERS",  "gfx_shade_low", "inv",   "0"},
+            {"FAR DETAIL",      "gfx_lod_low",   "inv",   "0"},
+            {"TEXTURES",        "gfx_tex_low",   "inv",   "0"},
+        };
+        final Button[] fxBtns = new Button[fxDefs.length];
+        final Runnable refreshFx = () -> {
+            android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            for (int k = 0; k < fxDefs.length; k++) {
+                String label = fxDefs[k][0], key = fxDefs[k][1], mode = fxDefs[k][2];
+                boolean isOn;
+                if ("aa_str".equals(mode)) {
+                    isOn = !"off".equals(aaMode(p));
+                } else if ("inv".equals(mode)) {
+                    isOn = !p.getBoolean(key, false);
+                } else {
+                    isOn = p.getBoolean(key, false);
+                }
+                Button b = fxBtns[k];
+                if (b == null) continue;
+                b.setText(label + ": " + (isOn ? "ON" : "OFF"));
+                b.setTextColor(isOn ? Color.rgb(24, 18, 8) : Color.rgb(180, 184, 194));
+                b.setBackground(rounded(
+                        isOn ? Color.rgb(236, 194, 48) : Color.argb(215, 28, 30, 38),
+                        isOn ? Color.rgb(255, 224, 102) : Color.argb(90, 120, 126, 140), 10));
+            }
+        };
+        for (int r = 0; r < fxDefs.length; r += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 3; c++) {
+                int idx = r + c;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, u(74), 1f);
+                if (c > 0) lp.leftMargin = u(14);
+                if (idx < fxDefs.length) {
+                    final int fIdx = idx;
+                    Button b = new Button(this);
+                    b.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+                    b.setAllCaps(true);
+                    b.setFocusable(false);
+                    b.setMinHeight(0);
+                    b.setMinimumHeight(0);
+                    b.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(23));
+                    b.setPadding(u(14), u(10), u(14), u(10));
+                    b.setOnClickListener(v -> {
+                        android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                        String key = fxDefs[fIdx][1], mode = fxDefs[fIdx][2];
+                        if ("aa_str".equals(mode)) {
+                            boolean wasOn = !"off".equals(aaMode(p));
+                            p.edit().putString(PREF_AA, wasOn ? "off" : "taa").apply();
+                        } else {
+                            p.edit().putBoolean(key, !p.getBoolean(key, false)).apply();
+                        }
+                        refreshFx.run();
+                        updateSettingButtons();
+                    });
+                    fxBtns[idx] = b;
+                    row.addView(b, lp);
+                } else {
+                    row.addView(new View(this), lp);
+                }
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = u(12);
+            fxPage.addView(row, rlp);
+        }
+        // ALL ON / ALL LIGHT quick bar
+        LinearLayout fxQuick = new LinearLayout(this);
+        fxQuick.setOrientation(LinearLayout.HORIZONTAL);
+        fxQuick.setGravity(Gravity.CENTER_HORIZONTAL);
+        Button allOnBtn = new Button(this);
+        allOnBtn.setText("ALL ON");
+        allOnBtn.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        allOnBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
+        allOnBtn.setTextColor(Color.rgb(24, 18, 8));
+        allOnBtn.setBackground(rounded(Color.rgb(236, 194, 48), Color.rgb(255, 224, 102), 10));
+        allOnBtn.setOnClickListener(v -> {
+            android.content.SharedPreferences.Editor ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+            ed.putString(PREF_AA, "taa");
+            for (String[] d : fxDefs) {
+                if ("inv".equals(d[2])) ed.putBoolean(d[1], false);
+                else if ("dir".equals(d[2])) ed.putBoolean(d[1], true);
+            }
+            ed.apply();
+            refreshFx.run();
+            updateSettingButtons();
         });
+        Button allOffBtn = new Button(this);
+        allOffBtn.setText("ALL OFF / LIGHT");
+        allOffBtn.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        allOffBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
+        allOffBtn.setTextColor(Color.rgb(235, 232, 226));
+        allOffBtn.setBackground(rounded(Color.argb(225, 36, 38, 48), Color.argb(120, 180, 180, 190), 10));
+        allOffBtn.setOnClickListener(v -> {
+            android.content.SharedPreferences.Editor ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+            ed.putString(PREF_AA, "off");
+            for (String[] d : fxDefs) {
+                if ("inv".equals(d[2])) ed.putBoolean(d[1], true);
+                else if ("dir".equals(d[2])) ed.putBoolean(d[1], false);
+            }
+            ed.apply();
+            refreshFx.run();
+            updateSettingButtons();
+        });
+        LinearLayout.LayoutParams qlp1 = new LinearLayout.LayoutParams(u(260), u(68));
+        LinearLayout.LayoutParams qlp2 = new LinearLayout.LayoutParams(u(280), u(68));
+        qlp2.leftMargin = u(20);
+        fxQuick.addView(allOnBtn, qlp1);
+        fxQuick.addView(allOffBtn, qlp2);
+        LinearLayout.LayoutParams fxQlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fxQlp.topMargin = u(10);
+        fxPage.addView(fxQuick, fxQlp);
+        refreshFx.run();
         FrameLayout effects = innerScreen(SCREEN_EFFECTS, fxPage, screenH, "EFFECTS");
         screenRoots[SCREEN_EFFECTS] = effects;
         place(root, effects, 0, 0, screenW, screenH);
@@ -1807,23 +1924,50 @@ public class Launcher extends Activity {
         screenRoots[SCREEN_PERFORMANCE] = performance;
         place(root, performance, 0, 0, screenW, screenH);
 
-        // ---- CONTROLS: Direct touch layout + options + live preview ----
+        // ---- CONTROLS: Camera Sensitivity % slider + clean controls (no Native TR icons, no preview box) ----
         LinearLayout ctlPage = new LinearLayout(this);
         ctlPage.setOrientation(LinearLayout.VERTICAL);
-        addChipRow(ctlPage, "Touch Layout",
-                new String[]{"Classic", "Native"},
-                new String[]{TOUCH_LAYOUT_CLASSIC, TOUCH_LAYOUT_NATIVE},
-                () -> touchLayout(getSharedPreferences(PREFS, MODE_PRIVATE)),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_TOUCH_LAYOUT, val).apply();
-                    updateSettingButtons();
-                });
+        LinearLayout sensCard = new LinearLayout(this);
+        sensCard.setOrientation(LinearLayout.VERTICAL);
+        sensCard.setPadding(u(24), u(18), u(24), u(18));
+        sensCard.setBackground(rounded(Color.argb(215, 22, 24, 34), Color.argb(90, 212, 162, 74), 12));
+        LinearLayout sensTop = new LinearLayout(this);
+        sensTop.setOrientation(LinearLayout.HORIZONTAL);
+        sensTop.setGravity(Gravity.CENTER_VERTICAL);
+        TextView sensLbl = uiText(28, Color.rgb(245, 240, 232));
+        sensLbl.setText("Camera Sensitivity (Touch Look)");
+        final TextView sensVal = uiText(28, GOLD);
+        int curSens = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("camera_sens_pct", 100);
+        sensVal.setText(curSens + "%");
+        sensTop.addView(sensLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sensTop.addView(sensVal, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sensCard.addView(sensTop);
+
+        android.widget.SeekBar sensBar = new android.widget.SeekBar(this);
+        sensBar.setMax(55); // 25% to 300% in 5% steps
+        sensBar.setProgress(Math.max(0, Math.min(55, (curSens - 25) / 5)));
+        sensBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int prog, boolean fromUser) {
+                int pct = 25 + prog * 5;
+                sensVal.setText(pct + "%");
+                if (fromUser) getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("camera_sens_pct", pct).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.topMargin = u(10);
+        sensCard.addView(sensBar, sblp);
+        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sclp.bottomMargin = u(18);
+        ctlPage.addView(sensCard, sclp);
+
         addTwoColGrid(ctlPage, SCREEN_CONTROLS, new RowButton[]{
                 gamepadBtn, padCustomizeBtn,
                 padPopupBtn, resetPadBtn
         });
-        touchPreview = new PreviewView();
-        addBlock(ctlPage, touchPreview, 260);
         FrameLayout controls = innerScreen(SCREEN_CONTROLS, ctlPage, screenH, "CONTROLS");
         screenRoots[SCREEN_CONTROLS] = controls;
         place(root, controls, 0, 0, screenW, screenH);
@@ -2048,11 +2192,27 @@ public class Launcher extends Activity {
 
     private FrameLayout innerScreen(int screen, LinearLayout page, int screenH, String titleText) {
         FrameLayout f = new FrameLayout(this);
-        TextView h = uiText(56, GOLD);
+        Button backPill = new Button(this);
+        backPill.setText("<- BACK");
+        backPill.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        backPill.setAllCaps(true);
+        backPill.setFocusable(false);
+        backPill.setMinHeight(0);
+        backPill.setMinimumHeight(0);
+        backPill.setMinWidth(0);
+        backPill.setMinimumWidth(0);
+        backPill.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(22));
+        backPill.setPadding(u(22), u(12), u(22), u(12));
+        backPill.setTextColor(Color.rgb(245, 240, 232));
+        backPill.setBackground(rounded(Color.argb(215, 32, 34, 46), Color.argb(120, 212, 162, 74), 10));
+        backPill.setOnClickListener(v -> showScreen(SCREEN_HOME));
+        place(f, backPill, contentX, u(50), u(156), u(68));
+
+        TextView h = uiText(52, GOLD);
         h.setText(titleText);
         h.setLetterSpacing(0.08f);
         h.setShadowLayer(u(6), 0, u(3), Color.argb(200, 30, 16, 0));
-        place(f, h, contentX, u(42), u(520), u(86));
+        place(f, h, contentX + u(176), u(46), u(420), u(80));
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
@@ -2095,7 +2255,7 @@ public class Launcher extends Activity {
         sv.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         screenScrolls[screen] = sv;
-        place(f, sv, contentX, scrollTop, contentW, u(1080) - scrollTop);
+        place(f, sv, contentX, scrollTop, contentW, screenH - scrollTop - u(24));
         f.setVisibility(View.GONE);
         return f;
     }

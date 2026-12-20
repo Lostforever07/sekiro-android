@@ -80,6 +80,7 @@ public class PadView extends View implements TouchOverlay {
     private int selected = -1; // btn index, -1 = left stick, -4 = right stick
     private float stickFx = -1, stickFy = -1, stickSize = 1f, defStickR;
     private float rStickFx = -1, rStickFy = -1, rStickSize = 1f;
+    private float cameraSens = 1.0f;
     private boolean hasSavedLayout, hasSavedRStick, layoutAMigrated;
     private float dragOffX, dragOffY, pinchDist;
     // Editor group drag: D-pad (btns 8..11) is bound as one cross.
@@ -546,7 +547,7 @@ public class PadView extends View implements TouchOverlay {
         if (!shown) return;
         stroke.setAlpha(alpha(110)); small.setAlpha(alpha(220));
         if (!editMode || stickInEditTab(false)) drawStick(cv, stickCx, stickCy, stickR, lx, ly);
-        if (!editMode || stickInEditTab(true)) drawStick(cv, rStickCx, rStickCy, rStickR, rx, ry);
+        // Right stick removed: built-in touch camera rotation handles camera look
         for (int i = 0; i < btns.length; i++) {
             Btn b = btns[i];
             if (!visible(i)) continue;
@@ -621,7 +622,7 @@ public class PadView extends View implements TouchOverlay {
         float rdx = x - rStickCx, rdy = y - rStickCy;
         float rDist = rdx * rdx + rdy * rdy;
         boolean lHit = (!editMode || stickInEditTab(false)) && lDist < stickR * stickR * 2.1f;
-        boolean rHit = (!editMode || stickInEditTab(true)) && rDist < rStickR * rStickR * 2.1f;
+        boolean rHit = false; // Right stick removed
         if (lHit && rHit) return lDist <= rDist ? -1 : -4;
         if (rHit) return -4;
         if (lHit) return -1;
@@ -637,7 +638,7 @@ public class PadView extends View implements TouchOverlay {
             if (!shown) return false;
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
             owner.put(id, h);
-            if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; }
+            if (h == -2) { rsX0 = lookX = e.getX(idx); rsY0 = lookY = e.getY(idx); rsT0 = e.getEventTime(); rsMoved = false; int pct = getContext().getSharedPreferences("sottr_prefs", android.content.Context.MODE_PRIVATE).getInt("camera_sens_pct", 100); cameraSens = Math.max(0.25f, Math.min(3.0f, pct / 100f)); }
             recompute();
             move(e);
             return true;
@@ -752,7 +753,7 @@ public class PadView extends View implements TouchOverlay {
                 if (dx != rx || -dy != ry) { rx = dx; ry = -dy; changed = true; }
             } else if (h == -2) {
                 if (Math.hypot(x - rsX0, y - rsY0) > Math.max(stickR * 0.15f, 12f)) rsMoved = true;
-                if (rsMoved) SottrActivity.nativeLook((x - lookX) * LOOK_GAIN / getWidth(), (y - lookY) * LOOK_GAIN / getHeight());
+                if (rsMoved) SottrActivity.nativeLook((x - lookX) * LOOK_GAIN * cameraSens / getWidth(), (y - lookY) * LOOK_GAIN * cameraSens / getHeight());
                 lookX = x; lookY = y;
             }
         }

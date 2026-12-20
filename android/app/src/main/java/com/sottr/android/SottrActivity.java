@@ -775,6 +775,11 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_MOTION_BLUR", motionBlur ? "1" : "0");
         nativeSetenv("W64_DOF", dof ? "1" : "0");
         nativeSetenv("SOTTR_WINFG", winfg ? "2" : "0");
+        android.content.SharedPreferences sekiroPrefs = getSharedPreferences("sottr_prefs", MODE_PRIVATE);
+        nativeSetenv("W64_GFX_LIGHT_LOW", sekiroPrefs.getBoolean("gfx_light_low", false) ? "1" : "0");
+        nativeSetenv("W64_GFX_FX_LOW", sekiroPrefs.getBoolean("gfx_fx_low", false) ? "1" : "0");
+        nativeSetenv("W64_GFX_WATER_LOW", sekiroPrefs.getBoolean("gfx_water_low", false) ? "1" : "0");
+        nativeSetenv("W64_GFX_SHADE_LOW", sekiroPrefs.getBoolean("gfx_shade_low", false) ? "1" : "0");
         nativeSetenv("SOTTR_UPSCALE", upscale);
         nativeSetenv("SOTTR_UPSCALE_SHARP", sharpen);
         String gameLang = (in != null && in.hasExtra("game_lang")) ? in.getStringExtra("game_lang") : Launcher.gameLang(prefs);
@@ -822,6 +827,9 @@ public class SottrActivity extends SDLActivity {
         /* Win-FG on: panel must show both frames (2x cap, max 120). */
         lp.preferredRefreshRate = winfg ? (float) Math.min(120, fpsCap * 2)
                 : (fpsCap <= 30) ? 60f : (float) fpsCap;
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            try { getWindow().getDecorView().setRequestedFrameRate(android.view.View.REQUESTED_FRAME_RATE_CATEGORY_HIGH); } catch (Throwable ignored) {}
+        }
         getWindow().setAttributes(lp);
 
         /* Vulkan driver selection (Auto / Bundled Turnip / System / Custom .zip/.so) */
