@@ -9,7 +9,7 @@ static const uint32_t k_zero_disp = 0;
 
 const w64_modspec_t w64_modspecs[] = {
     { "sekiro",       "sekiro.exe",          0x140000000ull, NULL, &k_zero_disp, NULL, 0 },
-    { "oo2core_6",    "oo2core_6_win64.dll", 0x180000000ull, NULL, &k_zero_disp, NULL, 0 },
+    { "oo2core_6_win64", "oo2core_6_win64.dll", 0x180000000ull, NULL, &k_zero_disp, NULL, 0 },
     { "fmodex64",     "fmodex64.dll",        0x181000000ull, NULL, &k_zero_disp, NULL, 0 },
     { "fmod_event64", "fmod_event64.dll",    0x182000000ull, NULL, &k_zero_disp, NULL, 0 },
 };
