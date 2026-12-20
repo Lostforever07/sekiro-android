@@ -350,6 +350,57 @@ static void ov_complete(uint64_t h, uint64_t ov, ssize_t n)
     if (ev && !(ev & 1)) w64_signal_event(ev);
     w64_iocp_post_for_handle(h, n < 0 ? 0 : (uint32_t)n, ov);
 }
+
+/* 2 MB (4 x 512 KB) thread-safe read-ahead cache for overlapped pread() on large .bdt archives */
+#define BDT_RA_SLOTS 4
+#define BDT_RA_SZ    (512 * 1024)
+typedef struct { int fd; off_t base; ssize_t len; uint64_t lru; uint8_t *buf; } bdt_ra_slot_t;
+static bdt_ra_slot_t g_bdt_ra[BDT_RA_SLOTS];
+static uint64_t g_bdt_ra_tick = 1;
+static pthread_mutex_t g_bdt_ra_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void bdt_ra_invalidate(int fd)
+{
+    if (fd < 0) return;
+    pthread_mutex_lock(&g_bdt_ra_mu);
+    for (int i = 0; i < BDT_RA_SLOTS; i++)
+        if (g_bdt_ra[i].fd == fd) g_bdt_ra[i].fd = -1;
+    pthread_mutex_unlock(&g_bdt_ra_mu);
+}
+
+static ssize_t bdt_pread_cached(int fd, void *dst, size_t len, off_t off)
+{
+    if (fd < 0 || len == 0 || len > 131072 || off < 0)
+        return pread(fd, dst, len, off);
+    off_t blk = off & ~((off_t)(BDT_RA_SZ - 1));
+    if (off + (off_t)len > blk + BDT_RA_SZ)
+        return pread(fd, dst, len, off);
+    pthread_mutex_lock(&g_bdt_ra_mu);
+    int hit = -1, victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < BDT_RA_SLOTS; i++) {
+        if (g_bdt_ra[i].fd == fd && g_bdt_ra[i].base == blk) { hit = i; break; }
+        if (g_bdt_ra[i].fd < 0) { victim = i; oldest = 0; }
+        else if (g_bdt_ra[i].lru < oldest) { oldest = g_bdt_ra[i].lru; victim = i; }
+    }
+    if (hit < 0) {
+        bdt_ra_slot_t *s = &g_bdt_ra[victim];
+        if (!s->buf) s->buf = (uint8_t *)malloc(BDT_RA_SZ);
+        if (!s->buf) { pthread_mutex_unlock(&g_bdt_ra_mu); return pread(fd, dst, len, off); }
+        ssize_t got = pread(fd, s->buf, BDT_RA_SZ, blk);
+        if (got < 0) { s->fd = -1; pthread_mutex_unlock(&g_bdt_ra_mu); return got; }
+        s->fd = fd; s->base = blk; s->len = got;
+        hit = victim;
+    }
+    bdt_ra_slot_t *s = &g_bdt_ra[hit];
+    s->lru = ++g_bdt_ra_tick;
+    off_t rel = off - blk;
+    ssize_t avail = (rel < s->len) ? (s->len - rel) : 0;
+    ssize_t copy = ((ssize_t)len < avail) ? (ssize_t)len : avail;
+    if (copy > 0) memcpy(dst, s->buf + rel, (size_t)copy);
+    pthread_mutex_unlock(&g_bdt_ra_mu);
+    return copy;
+}
 static void ReadFile_(CPU *c)
 {
     fobj_t *o = fobj(A(0));
@@ -358,7 +409,7 @@ static void ReadFile_(CPU *c)
     ssize_t n;
     if (ov) {
         off_t off = (off_t)(rd32(ov + 16) | ((uint64_t)rd32(ov + 20) << 32));
-        n = pread(o->fd, AP(1), AU(2), off);
+        n = bdt_pread_cached(o->fd, AP(1), AU(2), off);
     } else {
         n = read(o->fd, AP(1), AU(2));
     }
@@ -1183,7 +1234,7 @@ static void CloseHandle_(CPU *c)
     w64_iocp_forget_handle(h);
     fobj_t *o = w64_handle_get(h, H_FILE);
     if (o) {
-        if (w64_release_obj_ref(o)) { if (o->dirp) closedir(o->dirp); close(o->fd); free(o); }
+        if (w64_release_obj_ref(o)) { if (o->dirp) closedir(o->dirp); bdt_ra_invalidate(o->fd); close(o->fd); free(o); }
         w64_handle_close(h);
         RET(1);
     }

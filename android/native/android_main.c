@@ -803,8 +803,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
          * on-disk cache to separate; do not claim Mesa separation. */
         const char *mcache_env = getenv("SOTTR_MESA_CACHE_DIR");
         char mcache[1200];
+        const char *sd_fast = getenv("W64_SAVEDIR");
         if (mcache_env && *mcache_env)
             snprintf(mcache, sizeof mcache, "%s", mcache_env);
+        else if (sd_fast && *sd_fast)
+            snprintf(mcache, sizeof mcache, "%s/../mesa_cache", sd_fast);
         else
             snprintf(mcache, sizeof mcache, "%s/mesa_cache", w64_userdir);
         mkdirs(mcache);

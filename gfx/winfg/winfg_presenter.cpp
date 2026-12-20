@@ -566,10 +566,20 @@ bool ensure_fg(VkQueue queue) {
       ci.capabilities = g.zfg_caps;
       zerofg::Status st = zerofg::Status::kSuccess;
       auto inst = zerofg::Interpolator::Create(ci, &st);
-      if (!inst || st != zerofg::Status::kSuccess) return nullptr;
+      if (!inst || st != zerofg::Status::kSuccess) {
+        WLOG("ZeroFG Create(be=%d) failed st=%d api=0x%x sync2=%d extfmt=%d",
+             int(be), int(st), g.zfg_caps.effective_api_version,
+             g.zfg_caps.synchronization2_enabled ? 1 : 0,
+             g.zfg_caps.shader_storage_image_extended_formats_enabled ? 1 : 0);
+        return nullptr;
+      }
       st = inst->Resize(work_extent().width, work_extent().height,
                         g.format, VK_FORMAT_R8G8B8A8_UNORM);
-      if (st != zerofg::Status::kSuccess) return nullptr;
+      if (st != zerofg::Status::kSuccess) {
+        WLOG("ZeroFG Resize(be=%d) %ux%u fmt=%d failed st=%d",
+             int(be), work_extent().width, work_extent().height, int(g.format), int(st));
+        return nullptr;
+      }
       return inst;
     };
     g.fg = try_create(zerofg::Backend::kAuto);
@@ -1167,7 +1177,53 @@ VkResult VKAPI_CALL wrap_CreateDevice(VkPhysicalDevice phys,
   if (!instance_live(owner)) owner = any_live_instance();
   auto create = real_fn<PFN_vkCreateDevice>("vkCreateDevice", owner);
   if (!create) { disable_fg("vkCreateDevice unresolved"); return VK_ERROR_INITIALIZATION_FAILED; }
-  VkResult r = create(phys, ci, alloc, out);
+  VkDeviceCreateInfo ci_mod = *ci;
+  VkPhysicalDeviceFeatures f_copy{};
+  VkPhysicalDeviceSynchronization2Features s2_add{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, nullptr, VK_TRUE};
+  bool hw_extfmt = false, hw_sync2 = false;
+  if (fg_enabled()) {
+    if (auto gpdf2 = real_fn<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2", owner)) {
+      VkPhysicalDeviceVulkan13Features hw13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+      VkPhysicalDeviceFeatures2 hw2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &hw13};
+      gpdf2(phys, &hw2);
+      hw_extfmt = hw2.features.shaderStorageImageExtendedFormats != VK_FALSE;
+      hw_sync2 = hw13.synchronization2 != VK_FALSE;
+    }
+    bool found_f2 = false, found_s2 = false;
+    for (VkBaseOutStructure* p = reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(ci_mod.pNext));
+         p; p = p->pNext) {
+      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+        found_f2 = true;
+        if (hw_extfmt)
+          reinterpret_cast<VkPhysicalDeviceFeatures2*>(p)->features.shaderStorageImageExtendedFormats = VK_TRUE;
+      } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+        found_s2 = true;
+        if (hw_sync2)
+          reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(p)->synchronization2 = VK_TRUE;
+      } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
+        found_s2 = true;
+        if (hw_sync2)
+          reinterpret_cast<VkPhysicalDeviceSynchronization2Features*>(p)->synchronization2 = VK_TRUE;
+      }
+    }
+    if (!found_f2 && hw_extfmt) {
+      if (ci_mod.pEnabledFeatures) f_copy = *ci_mod.pEnabledFeatures;
+      f_copy.shaderStorageImageExtendedFormats = VK_TRUE;
+      ci_mod.pEnabledFeatures = &f_copy;
+    }
+    if (!found_s2 && hw_sync2) {
+      s2_add.pNext = const_cast<void*>(ci_mod.pNext);
+      ci_mod.pNext = &s2_add;
+    }
+  }
+  const VkDeviceCreateInfo* ci_use = fg_enabled() ? &ci_mod : ci;
+  VkResult r = create(phys, ci_use, alloc, out);
+  if (r != VK_SUCCESS && ci_use != ci) {
+    WLOG("vkCreateDevice with ZeroFG features failed (%d), retrying stock ci", int(r));
+    ci_use = ci;
+    r = create(phys, ci, alloc, out);
+  }
   if (r == VK_SUCCESS && out && *out) {
     g.phys = phys; g.device = *out;
     g.device_instance[*out] = owner;
@@ -1185,11 +1241,11 @@ VkResult VKAPI_CALL wrap_CreateDevice(VkPhysicalDevice phys,
       if (props.apiVersion < g.zfg_caps.effective_api_version)
         g.zfg_caps.effective_api_version = props.apiVersion;
     }
-    if (ci && ci->pEnabledFeatures) {
+    if (ci_use && ci_use->pEnabledFeatures) {
       g.zfg_caps.shader_storage_image_extended_formats_enabled =
-          ci->pEnabledFeatures->shaderStorageImageExtendedFormats != VK_FALSE;
+          ci_use->pEnabledFeatures->shaderStorageImageExtendedFormats != VK_FALSE;
     }
-    for (const VkBaseInStructure* p = ci ? reinterpret_cast<const VkBaseInStructure*>(ci->pNext) : nullptr;
+    for (const VkBaseInStructure* p = ci_use ? reinterpret_cast<const VkBaseInStructure*>(ci_use->pNext) : nullptr;
          p; p = p->pNext) {
       if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
         auto* f2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(p);

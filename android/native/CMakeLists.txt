@@ -68,6 +68,7 @@ function(sottr_game_library name)
 endfunction()
 
 set(ZEROFG_PREBUILT_SHADERS "ON" CACHE STRING "" FORCE)
+set(ZEROFG_DF_DIRECT_RGBA8 ON CACHE BOOL "" FORCE)
 if(EXISTS "${CMAKE_SYSROOT}/usr/include/vulkan/vulkan.h")
   set(ZEROFG_VULKAN_HEADERS_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
 endif()
