@@ -846,6 +846,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     { FILE *lf = fopen(logp, "a"); if (lf) { fputs("===== launch =====\n", lf); fclose(lf); } }
     setenv("W64_LOGFILE", logp, 0);
     setenv("W64_LOG", "1", 0);
+    { extern void w64_log_set_force(int); w64_log_set_force(1); }
     w64_log_error("[input] hw-pad-xinput-only-v2 keyboard-mirror=0 gamepad-back-esc=0 trigger-fallback=android-key+axis sdl-axis=kept touch-nav=kept");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
