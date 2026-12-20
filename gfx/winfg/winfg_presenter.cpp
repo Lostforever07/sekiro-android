@@ -199,8 +199,6 @@ struct State {
 
   std::unique_ptr<zerofg::Interpolator> fg;
   zerofg::Capabilities zfg_caps{};
-  winfg::InstanceDispatch idisp;
-  winfg::DeviceDispatch ddisp;
   bool fg_tried = false;
   VkExtent2D fg_extent{0, 0};
 
@@ -556,39 +554,6 @@ bool ensure_fg(VkQueue queue) {
       return false;
     }
     // Dispatch tables from the real driver entry points (never our wraps).
-    g.idisp = winfg::InstanceDispatch{};
-    g.idisp.GetInstanceProcAddr = g.real_gipa;
-    g.idisp.GetPhysicalDeviceMemoryProperties =
-        real_fn<PFN_vkGetPhysicalDeviceMemoryProperties>(
-            "vkGetPhysicalDeviceMemoryProperties", g.device_owner);
-    g.idisp.GetPhysicalDeviceProperties =
-        real_fn<PFN_vkGetPhysicalDeviceProperties>(
-            "vkGetPhysicalDeviceProperties", g.device_owner);
-    g.ddisp = winfg::DeviceDispatch{};
-    auto& d = g.ddisp;
-#define LOAD(field) d.field = dev_fn<PFN_vk##field>("vk" #field)
-    LOAD(GetDeviceProcAddr); LOAD(QueueSubmit); LOAD(DeviceWaitIdle);
-    LOAD(CreateImage); LOAD(DestroyImage); LOAD(CreateImageView);
-    LOAD(DestroyImageView); LOAD(AllocateMemory); LOAD(FreeMemory);
-    LOAD(BindImageMemory); LOAD(GetImageMemoryRequirements);
-    LOAD(CreateBuffer); LOAD(DestroyBuffer); LOAD(GetBufferMemoryRequirements);
-    LOAD(BindBufferMemory); LOAD(MapMemory); LOAD(UnmapMemory);
-    LOAD(CreateSampler); LOAD(DestroySampler);
-    LOAD(CreateShaderModule); LOAD(DestroyShaderModule);
-    LOAD(CreateDescriptorSetLayout); LOAD(DestroyDescriptorSetLayout);
-    LOAD(CreatePipelineLayout); LOAD(DestroyPipelineLayout);
-    LOAD(CreateComputePipelines); LOAD(DestroyPipeline);
-    LOAD(CreateDescriptorPool); LOAD(DestroyDescriptorPool);
-    LOAD(ResetDescriptorPool); LOAD(AllocateDescriptorSets);
-    LOAD(UpdateDescriptorSets); LOAD(CmdBindPipeline);
-    LOAD(CmdBindDescriptorSets); LOAD(CmdDispatch); LOAD(CmdPipelineBarrier);
-    LOAD(CmdCopyImage); LOAD(CmdClearColorImage);
-#undef LOAD
-    if (!g.idisp.GetPhysicalDeviceMemoryProperties || !d.CreateImage ||
-        !d.CreateComputePipelines || !d.CmdDispatch || !d.DeviceWaitIdle) {
-      disable_fg("engine dispatch unresolved");
-      return false;
-    }
     auto try_create = [&](zerofg::Backend be) -> std::unique_ptr<zerofg::Interpolator> {
       zerofg::CreateInfo ci{};
       ci.vulkan.instance = g.instance;
@@ -1910,7 +1875,7 @@ void VKAPI_CALL wrap_DestroyDevice(VkDevice dev, const VkAllocationCallbacks* al
   {
     std::lock_guard<std::mutex> lk(g.mu);
     if (dev == g.device) {
-      if (g.fg) g.fg->destroy();
+      g.fg.reset();
       destroy_owned();
       forget_device_state();
       g.device = VK_NULL_HANDLE;
