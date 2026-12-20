@@ -92,6 +92,8 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
 
 void w64_shutdown(int code)
 {
+    fprintf(stderr, "[android] w64_shutdown(%d)\n", code);
+    fflush(stderr);
     w64_log("[android] exit %d", code);
     _exit(code);
 }

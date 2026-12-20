@@ -315,8 +315,8 @@ static void GetStartupInfoW_(CPU *c) { memset(AP(0), 0, 104); wr32(A(0), 104); R
 
 /* ------------------------------------------------------------------ process */
 void w64_shutdown(int code);
-static void ExitProcess_(CPU *c) { w64_log("[proc] ExitProcess(%d)", AI(0)); w64_shutdown(AI(0)); }
-static void TerminateProcess_(CPU *c) { w64_log("[proc] TerminateProcess(%d)", AI(1)); w64_shutdown(AI(1)); }
+static void ExitProcess_(CPU *c) { extern void w64_log_set_force(int); extern void w64_backtrace(CPU *); w64_log_set_force(1); w64_log_error("[proc] ExitProcess(%d) from %#llx", AI(0), (unsigned long long)rd64(c->rsp)); w64_backtrace(c); fflush(stderr); w64_shutdown(AI(0)); }
+static void TerminateProcess_(CPU *c) { extern void w64_log_set_force(int); extern void w64_backtrace(CPU *); w64_log_set_force(1); w64_log_error("[proc] TerminateProcess(%d) from %#llx", AI(1), (unsigned long long)rd64(c->rsp)); w64_backtrace(c); fflush(stderr); w64_shutdown(AI(1)); }
 static void GetExitCodeProcess_(CPU *c) { if (A(1)) wr32(A(1), 0); RET(1); }
 static void CreateProcessW_(CPU *c) { char *u = A(1) ? w16_to_utf8(AW(1), -1) : strdup(""); w64_log("[proc] CreateProcessW %s (refused)", u); free(u); w64_set_last_error(2); RET(0); }
 static void IsDebuggerPresent_(CPU *c) { static int d = -1; if (d < 0) d = getenv("W64_UE_LOG") != NULL; RET(d ? 1 : 0); }
