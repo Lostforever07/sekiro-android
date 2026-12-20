@@ -752,6 +752,8 @@ public class SottrActivity extends SDLActivity {
         int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : Launcher.fpsCap(prefs);
         if (fpsCap != 30 && fpsCap != 60 && fpsCap != 90 && fpsCap != 120) fpsCap = 60;
         nativeSetenv("W64_GFX_PRESET", preset);
+        String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
+        nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         /* gfx-real-v1/winfg-v1/upscale-v1: always explicit on or off, so
          * a stale env can never enable a path. Language is the one

@@ -814,10 +814,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     {
         char errp[1200];
         snprintf(errp, sizeof errp, "%s/stderr.log", w64_userdir);
-        /* Append, never truncate: a second launch in the same export
-         * window used to erase the first launch's evidence (2026-12-13
-         * log: two launches, only the second one's marker survived). */
-        if (freopen(errp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+        {
+            char prevp[1216];
+            snprintf(prevp, sizeof prevp, "%s/stderr.prev.log", w64_userdir);
+            rename(errp, prevp);
+        }
+        if (freopen(errp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
     fprintf(stderr, "===== launch =====\n[WinFG] SDL_main start SOTTR_WINFG=%s SOTTR_UPSCALE=%s SOTTR_SURFACE_SIZE=%s\n"
                     "[input] hw-pad-xinput-only-v2 keyboard-mirror=0 gamepad-back-esc=0 trigger-fallback=android-key+axis sdl-axis=kept touch-nav=kept sparse-proof-v1=present+device+input\n",
@@ -842,8 +844,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     char logp[1200];
     snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
-    /* Append with separator instead of unlink: keep previous launch. */
-    { FILE *lf = fopen(logp, "a"); if (lf) { fputs("===== launch =====\n", lf); fclose(lf); } }
+    {
+        char prevp[1216];
+        snprintf(prevp, sizeof prevp, "%s/runtime.prev.log", w64_userdir);
+        rename(logp, prevp);
+        FILE *lf = fopen(logp, "w");
+        if (lf) { fputs("===== launch =====\n", lf); fclose(lf); }
+    }
     setenv("W64_LOGFILE", logp, 0);
     setenv("W64_LOG", "1", 0);
     { extern void w64_log_set_force(int); w64_log_set_force(1); }
@@ -942,6 +949,14 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2); /* latency switch: 1 at 30 = tighter pacing */
             if (!perf_on("W64_PERF_ASYNC"))
                 fprintf(cf, "dxvk.numCompilerThreads = 1\n");
+            {
+                const char *mb = getenv("W64_MIP_LOD_BIAS");
+                if (mb && *mb && strcmp(mb, "0.0") != 0 && strcmp(mb, "0") != 0)
+                    fprintf(cf, "d3d11.samplerLodBias = %s\n", mb);
+                const char *an = getenv("W64_GFX_ANISO_TRI");
+                if (an && *an && strcmp(an, "0") != 0)
+                    fprintf(cf, "d3d11.samplerAnisotropy = 0\n");
+            }
             if (is_panvk) {
                 fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
             } else if (low_ram0) {
@@ -988,6 +1003,76 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("W64_SCREEN", scr, 1);
     { extern void sottr_reg_defaults(void); sottr_reg_defaults(); }
     { extern void sottr_apply_gfx_switches(void); sottr_apply_gfx_switches(); }
+    {
+        /* Write real Sekiro GraphicsConfig.xml (UTF-16LE with BOM) into W64_SAVEDIR */
+        const char *sd = getenv("W64_SAVEDIR");
+        if (sd && *sd) {
+            int is_low = strcmp(preset, "low") == 0;
+            int is_high = strcmp(preset, "high") == 0;
+            const char *base = is_low ? "LOW" : (is_high ? "HIGH" : "MEDIUM");
+            const char *e_tex = getenv("W64_GFX_TEX_LOW");
+            const char *e_shd = getenv("W64_GFX_SHADOW_LOW");
+            const char *e_ao  = getenv("W64_GFX_AO_OFF");
+            const char *e_vol = getenv("W64_GFX_VOL_OFF");
+            const char *e_ssr = getenv("W64_GFX_SSR_OFF");
+            const char *e_lod = getenv("W64_GFX_LOD_LOW");
+            const char *e_aa  = getenv("W64_AA");
+            const char *e_mb  = getenv("W64_MOTION_BLUR");
+            const char *e_dof = getenv("W64_DOF");
+            const char *q_tex = (e_tex && *e_tex == '1') ? "LOW" : base;
+            const char *q_shd = (e_shd && *e_shd == '1') ? "LOW" : base;
+            const char *q_ao  = (e_ao  && *e_ao  == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
+            const char *q_vol = (e_vol && *e_vol == '1') ? "DISABLE" : (is_low ? "DISABLE" : base);
+            const char *q_ref = (e_ssr && *e_ssr == '1') ? "LOW" : base;
+            const char *q_fx  = (e_lod && *e_lod == '1') ? "LOW" : base;
+            const char *q_aa  = (e_aa  && strcmp(e_aa, "off") == 0) ? "DISABLE" : "ENABLE";
+            const char *q_mb  = (e_mb  && *e_mb  == '1') ? "MEDIUM" : "DISABLE";
+            const char *q_dof = (e_dof && *e_dof == '1') ? "MEDIUM" : "DISABLE";
+            char xml[2048];
+            int n = snprintf(xml, sizeof xml,
+                "<?xml version=\"1.0\" encoding=\"UTF-16\" ?>\r\n"
+                "<config>\r\n"
+                "<ScreenMode>WINDOW</ScreenMode>\r\n"
+                "<Resolution-WindowScreenWidth>%d</Resolution-WindowScreenWidth>\r\n"
+                "<Resolution-WindowScreenHeight>%d</Resolution-WindowScreenHeight>\r\n"
+                "<Resolution-FullScreenWidth>%d</Resolution-FullScreenWidth>\r\n"
+                "<Resolution-FullScreenHeight>%d</Resolution-FullScreenHeight>\r\n"
+                "<Auto-detectBestRenderingSettings>OFF</Auto-detectBestRenderingSettings>\r\n"
+                "<QualitySetting>CUSTOM</QualitySetting>\r\n"
+                "<TextureQuality>%s</TextureQuality>\r\n"
+                "<Antialiasing>%s</Antialiasing>\r\n"
+                "<SSAO>%s</SSAO>\r\n"
+                "<DepthOfField>%s</DepthOfField>\r\n"
+                "<MotionBlur>%s</MotionBlur>\r\n"
+                "<ShadowQuality>%s</ShadowQuality>\r\n"
+                "<LightingQuality>%s</LightingQuality>\r\n"
+                "<EffectsQuality>%s</EffectsQuality>\r\n"
+                "<ReflectionQuality>%s</ReflectionQuality>\r\n"
+                "<WaterSurfaceQuality>%s</WaterSurfaceQuality>\r\n"
+                "<ShaderQuality>%s</ShaderQuality>\r\n"
+                "<VolumetricEffectQuality>%s</VolumetricEffectQuality>\r\n"
+                "</config>\r\n",
+                g_sw, g_sh, g_sw, g_sh,
+                q_tex, q_aa, q_ao, q_dof, q_mb,
+                q_shd, q_fx, q_fx, q_ref, q_ref, q_fx, q_vol);
+            if (n > 0 && n < (int)sizeof xml) {
+                char gp[1280];
+                snprintf(gp, sizeof gp, "%s/GraphicsConfig.xml", sd);
+                FILE *gf = fopen(gp, "wb");
+                if (gf) {
+                    unsigned char bom[2] = {0xFF, 0xFE};
+                    fwrite(bom, 1, 2, gf);
+                    for (int i = 0; i < n; i++) {
+                        unsigned char u16[2] = {(unsigned char)xml[i], 0};
+                        fwrite(u16, 1, 2, gf);
+                    }
+                    fclose(gf);
+                    w64_log_error("[sekiro] GraphicsConfig.xml written (%dx%d preset=%s tex=%s shadow=%s ssao=%s vol=%s fx=%s)",
+                        g_sw, g_sh, preset, q_tex, q_shd, q_ao, q_vol, q_fx);
+                }
+            }
+        }
+    }
     { extern void w64_seed_profile(void); w64_seed_profile(); }
     /* saves=private-v1 + remote-storage-snapshot-v1: prewarm the saves
      * snapshot off-thread long before Continue/New Game is reachable. */

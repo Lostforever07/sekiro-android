@@ -30,7 +30,7 @@ import java.util.List;
 final class RenderRes {
     private RenderRes() { }
 
-    static final String[] ALL = {"540", "720", "h640", "h720", "h900", "native"};
+    static final String[] ALL = {"360", "432", "540", "720", "h640", "h720", "h900", "native"};
 
     static String normalizeResMode(String mode) {
         if ("900".equals(mode)) return "h720";    // old 1600-wide
@@ -43,10 +43,8 @@ final class RenderRes {
     static int[] renderSize(String mode, int panelW, int panelH) {
         if (panelW < panelH) { int t = panelW; panelW = panelH; panelH = t; }
         mode = normalizeResMode(mode);
-        if ("540".equals(mode) || "720".equals(mode)) {
-            // Exact pre-clarity math: fixed width, height to a multiple
-            // of 16, panel untouched when it is already narrower.
-            int maxW = "540".equals(mode) ? 960 : 1280;
+        if ("360".equals(mode) || "432".equals(mode) || "540".equals(mode) || "720".equals(mode)) {
+            int maxW = "360".equals(mode) ? 640 : "432".equals(mode) ? 768 : "540".equals(mode) ? 960 : 1280;
             if (panelW <= maxW) return new int[]{panelW, panelH};
             int sh = Math.round((float) panelH * maxW / panelW / 16f) * 16;
             return new int[]{maxW, Math.max(16, sh)};

@@ -66,6 +66,7 @@ public class Launcher extends Activity {
     static final String PREF_WINFG = "winfg_x2";   // Win-FG x2, default off
     static final String PREF_UPSCALE = "upscale_mode"; // off | sgsr1 | fsr1, default off
     static final String PREF_SHARPEN = "upscale_sharpen"; // low | default | high
+    static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
     static final String PREF_LANG = "game_lang";   // game (unset) | Steam spelling
     static final String PREF_GFX_REAL_V1 = "gfx_real_v1";
     // 12 SOTTR Steam languages (exact spellings; no Dutch/Japanese).
@@ -176,8 +177,12 @@ public class Launcher extends Activity {
     private ScrollView[] screenScrolls;
     @SuppressWarnings("unchecked")
     private final List<RowButton>[] screenRows = new List[]{
-            new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
-    private final int[] selectedRows = new int[4];
+            new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
+            new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+    private final int[] selectedRows = new int[6];
+    private final List<Runnable> chipRefreshes = new ArrayList<>();
+    private View homeVignette, innerBackdrop;
+    private int fullScreenW, fullScreenH;
     private FooterView footer;
     private PreviewView touchPreview;
     private boolean gameReady;
@@ -546,6 +551,7 @@ public class Launcher extends Activity {
                 : "system".equals(mode) ? getString(R.string.value_system) : getString(R.string.value_auto);
         drvBtn.setRow(getString(R.string.label_driver), shortDriver, driverLabel(p));
         removeDrvBtn.setVisibility(selCustom != null ? View.VISIBLE : View.GONE);
+        for (Runnable r : chipRefreshes) r.run();
         if (screenRows != null) validateSelection(currentScreen);
     }
 
@@ -811,8 +817,7 @@ public class Launcher extends Activity {
     private static final int CYAN = Color.rgb(184, 246, 240);
     private static final int CREAM = Color.rgb(243, 236, 222);
     private static final int CREAM_DIM = Color.rgb(174, 196, 196);
-    private static final int SCREEN_HOME = 0, SCREEN_GRAPHICS = 1,
-            SCREEN_CONTROLS = 2, SCREEN_OPTIONS = 3;
+    private static final int SCREEN_HOME = 0, SCREEN_GRAPHICS = 1, SCREEN_EFFECTS = 2, SCREEN_PERFORMANCE = 3, SCREEN_CONTROLS = 4, SCREEN_OPTIONS = 5;
 
     /** Design units: the approved art is 1280 px tall, so every launcher
      *  measurement scales from the real display height. */
@@ -891,61 +896,46 @@ public class Launcher extends Activity {
             float w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
             boolean on = selected && isEnabled();
-            float inset = u(on ? 5 : 3), chamfer = u(style == MENU ? 30 : 20);
-            Path path = chamferPath(inset, inset, w - 2 * inset, h - 2 * inset, chamfer);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            // Drop shadow / moving gold glow.
-            p.setStyle(Paint.Style.STROKE);
-            if (on) {
-                for (int i = 4; i >= 1; i--) {
-                    p.setStrokeWidth(u(2 + i * 3));
-                    p.setColor(Color.argb(26 + (4 - i) * 28, 255, 150, 30));
-                    cv.drawPath(path, p);
+            if (style == MENU) {
+                if (on) {
+                    Path brush = new Path();
+                    brush.moveTo(u(8), h * 0.20f);
+                    brush.quadTo(w * 0.48f, h * 0.06f, w - u(16), h * 0.24f);
+                    brush.lineTo(w - u(4), h * 0.78f);
+                    brush.quadTo(w * 0.45f, h * 0.94f, u(14), h * 0.80f);
+                    brush.close();
+                    p.setStyle(Paint.Style.FILL);
+                    p.setShader(new LinearGradient(0, 0, w, 0,
+                            new int[]{Color.argb(235, 218, 92, 22), Color.argb(220, 180, 62, 14), Color.argb(0, 140, 38, 8)},
+                            new float[]{0f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+                    cv.drawPath(brush, p);
+                    p.setShader(null);
+                } else {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setShader(new LinearGradient(0, 0, w, 0,
+                            new int[]{Color.argb(95, 12, 12, 16), Color.argb(0, 12, 12, 16)},
+                            new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+                    cv.drawRoundRect(new android.graphics.RectF(u(6), u(8), w - u(6), h - u(8)), u(10), u(10), p);
+                    p.setShader(null);
                 }
             } else {
-                p.setStrokeWidth(u(5));
-                p.setColor(Color.argb(120, 0, 0, 0));
-                cv.save();
-                cv.translate(0, u(4));
-                cv.drawPath(path, p);
-                cv.restore();
+                float inset = u(3);
+                android.graphics.RectF rr = new android.graphics.RectF(inset, inset, w - inset, h - inset);
+                float rad = u(14);
+                p.setStyle(Paint.Style.FILL);
+                int top = on ? Color.argb(235, 168, 76, 22)
+                        : isEnabled() ? Color.argb(215, 24, 26, 34) : Color.argb(160, 18, 19, 24);
+                int bot = on ? Color.argb(235, 108, 44, 12)
+                        : isEnabled() ? Color.argb(220, 16, 18, 24) : Color.argb(165, 14, 15, 20);
+                p.setShader(new LinearGradient(0, 0, 0, h, top, bot, Shader.TileMode.CLAMP));
+                cv.drawRoundRect(rr, rad, rad, p);
+                p.setShader(null);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(u(on ? 3f : 1.6f));
+                p.setColor(on ? GOLD : Color.argb(65, 225, 185, 110));
+                cv.drawRoundRect(rr, rad, rad, p);
             }
-            // Glass body.
-            p.setStyle(Paint.Style.FILL);
-            int top = on ? Color.argb(242, 208, 128, 36)
-                    : isEnabled() ? Color.argb(222, 24, 74, 80) : Color.argb(190, 18, 34, 38);
-            int mid = on ? Color.argb(242, 154, 84, 18)
-                    : isEnabled() ? Color.argb(226, 13, 48, 56) : Color.argb(190, 12, 24, 28);
-            int bot = on ? Color.argb(245, 92, 48, 10)
-                    : isEnabled() ? Color.argb(232, 7, 26, 34) : Color.argb(195, 8, 17, 20);
-            p.setShader(new LinearGradient(0, 0, 0, h, new int[]{top, mid, bot},
-                    new float[]{0f, 0.48f, 1f}, Shader.TileMode.CLAMP));
-            cv.drawPath(path, p);
-            p.setShader(null);
-            // Diagonal glass sheen + top highlight.
-            cv.save();
-            cv.clipPath(path);
-            p.setColor(Color.argb(on ? 30 : 20, 255, 255, 255));
-            Path sheen = new Path();
-            sheen.moveTo(w * 0.06f, h);
-            sheen.lineTo(w * 0.34f, 0);
-            sheen.lineTo(w * 0.58f, 0);
-            sheen.lineTo(w * 0.30f, h);
-            sheen.close();
-            cv.drawPath(sheen, p);
-            p.setColor(Color.argb(70, 255, 255, 255));
-            cv.drawRect(inset + chamfer, inset + u(3), w - inset - chamfer, inset + u(6), p);
-            cv.restore();
-            // Bevel border.
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(u(on ? 4 : 2.5f));
-            p.setColor(on ? Color.rgb(255, 205, 105)
-                    : isEnabled() ? Color.argb(215, 150, 225, 220) : Color.argb(110, 130, 160, 160));
-            cv.drawPath(path, p);
-            p.setStrokeWidth(Math.max(1f, u(1.2f)));
-            p.setColor(Color.argb(130, 0, 0, 0));
-            cv.drawPath(chamferPath(inset + u(5), inset + u(5),
-                    w - 2 * inset - u(10), h - 2 * inset - u(10), Math.max(0, chamfer - u(5))), p);
 
             float textX = u(style == MENU ? 48 : 36);
             float rightLimit = w - u(28);
@@ -1359,6 +1349,8 @@ public class Launcher extends Activity {
 
     private void showScreen(int screen) {
         currentScreen = screen;
+        if (homeVignette != null) homeVignette.setVisibility(screen == SCREEN_HOME ? View.VISIBLE : View.GONE);
+        if (innerBackdrop != null) innerBackdrop.setVisibility(screen != SCREEN_HOME ? View.VISIBLE : View.GONE);
         if (screenRoots != null) {
             for (int i = 0; i < screenRoots.length; i++) {
                 if (screenRoots[i] != null) {
@@ -1367,7 +1359,8 @@ public class Launcher extends Activity {
             }
         }
         if (footer != null) {
-            footer.showChange = screen == SCREEN_GRAPHICS || screen == SCREEN_CONTROLS;
+            footer.showChange = screen == SCREEN_GRAPHICS || screen == SCREEN_EFFECTS
+                    || screen == SCREEN_PERFORMANCE || screen == SCREEN_CONTROLS;
             footer.showTouchBack = screen != SCREEN_HOME;
             footer.setContentDescription(footer.showTouchBack
                     ? getString(R.string.launcher_back) : null);
@@ -1394,7 +1387,7 @@ public class Launcher extends Activity {
             showScreen(dir > 0 ? SCREEN_GRAPHICS : SCREEN_OPTIONS);
             return;
         }
-        int next = SCREEN_GRAPHICS + ((currentScreen - SCREEN_GRAPHICS + dir + 3) % 3);
+        int next = SCREEN_GRAPHICS + ((currentScreen - SCREEN_GRAPHICS + dir + 5) % 5);
         showScreen(next);
     }
 
@@ -1470,28 +1463,34 @@ public class Launcher extends Activity {
         int screenW = Math.max(dm.widthPixels, dm.heightPixels);
         int screenH = Math.min(dm.widthPixels, dm.heightPixels);
         uiScale = screenH / 1280f;
-        // Wide fit, no crop and no bars: panel takes 46% of a wide phone
-        // (its dark centre widens, frame/title stay), the exact
-        // Lara/eclipse scene is right-anchored at full height, and a
-        // jungle/ruins extension fills only the gap between them.
-        panelW = Math.max(u(880), Math.min(u(1340), Math.round(screenW * 0.46f)));
-        contentX = u(148);
-        contentW = panelW - u(272);
+        fullScreenW = screenW;
+        fullScreenH = screenH;
+        panelW = Math.max(u(760), Math.min(u(1080), Math.round(screenW * 0.40f)));
+        contentX = u(76);
+        contentW = screenW - u(152);
 
         FrameLayout root = new FrameLayout(this);
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                new int[]{Color.rgb(12, 13, 18), Color.rgb(18, 21, 28), Color.rgb(10, 12, 16)});
-        root.setBackground(bg);
-        View panelBg = new View(this);
-        GradientDrawable panelDraw = new GradientDrawable();
-        panelDraw.setColor(Color.argb(225, 16, 18, 24));
-        panelDraw.setStroke(Math.max(1, u(2)), Color.argb(45, 220, 195, 140));
-        panelBg.setBackground(panelDraw);
-        place(root, panelBg, 0, 0, panelW, screenH);
+        root.setBackgroundColor(Color.rgb(10, 11, 15));
 
-        screenRoots = new View[4];
-        screenScrolls = new ScrollView[4];
+        ImageView bgArt = new ImageView(this);
+        bgArt.setImageResource(R.drawable.sekiro_bg);
+        bgArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bgArt.setClickable(false);
+        place(root, bgArt, 0, 0, screenW, screenH);
+
+        homeVignette = new View(this);
+        homeVignette.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.argb(215, 10, 10, 14), Color.argb(145, 10, 10, 14), Color.argb(0, 10, 10, 14)}));
+        place(root, homeVignette, 0, 0, Math.round(screenW * 0.62f), screenH);
+
+        innerBackdrop = new View(this);
+        innerBackdrop.setBackgroundColor(Color.argb(218, 12, 13, 18));
+        innerBackdrop.setVisibility(View.GONE);
+        place(root, innerBackdrop, 0, 0, screenW, screenH);
+
+        screenRoots = new View[6];
+        screenScrolls = new ScrollView[6];
 
         // ---- Real actions/settings (same prefs as before) ----
         importBtn = featureButton(0, v -> pickFolder());
@@ -1643,17 +1642,32 @@ public class Launcher extends Activity {
         locationView = glassText(23, CREAM);
         helpView = glassText(21, CREAM_DIM);
 
-        // ---- HOME: clean text title + START / GRAPHICS / CONTROLS / OPTIONS / EXIT ----
+        // ---- HOME: exact Wolf bg + transparent Sekiro title + clean brushstroke menu ----
         FrameLayout home = new FrameLayout(this);
-        TextView homeTitle = uiText(88, GOLD);
-        homeTitle.setText("SEKIRO");
-        homeTitle.setLetterSpacing(0.10f);
-        homeTitle.setShadowLayer(u(8), 0, u(4), Color.argb(210, 40, 24, 0));
-        place(home, homeTitle, contentX, u(72), contentW, u(128));
-        TextView homeSub = uiText(32, CREAM_DIM);
-        homeSub.setText("SHADOWS DIE TWICE");
-        homeSub.setLetterSpacing(0.14f);
-        place(home, homeSub, contentX + u(4), u(204), contentW, u(54));
+        android.graphics.Bitmap logoBmp = loadTransparentLogo();
+        int menuStartY;
+        int homeColW = Math.min(u(700), Math.round(screenW * 0.36f));
+        if (logoBmp != null) {
+            ImageView logoIv = new ImageView(this);
+            logoIv.setImageBitmap(logoBmp);
+            logoIv.setScaleType(ImageView.ScaleType.FIT_START);
+            int lw = Math.min(u(820), Math.round(screenW * 0.42f));
+            int lh = Math.max(u(140), Math.round(lw * (logoBmp.getHeight() / (float) logoBmp.getWidth())));
+            place(home, logoIv, contentX, u(54), lw, lh);
+            menuStartY = u(54) + lh + u(46);
+        } else {
+            TextView homeTitle = uiText(88, GOLD);
+            homeTitle.setText("SEKIRO");
+            homeTitle.setLetterSpacing(0.10f);
+            homeTitle.setShadowLayer(u(8), 0, u(4), Color.argb(210, 40, 24, 0));
+            place(home, homeTitle, contentX, u(64), homeColW, u(120));
+            TextView homeSub = uiText(30, CREAM_DIM);
+            homeSub.setText("SHADOWS DIE TWICE");
+            homeSub.setLetterSpacing(0.14f);
+            place(home, homeSub, contentX + u(4), u(188), homeColW, u(48));
+            menuStartY = u(276);
+        }
+
         play = new RowButton(RowButton.MENU);
         play.setOnClickListener(v -> {
             if (importer != null) return;
@@ -1663,98 +1677,169 @@ public class Launcher extends Activity {
                 showStatus(R.string.launcher_import_first);
             }
         });
-        RowButton[] menu = new RowButton[5];
+        String[] homeNames = {"PLAY", "GRAPHICS", "EFFECTS", "PERFORMANCE", "CONTROLS", "SETTINGS", "EXIT"};
+        RowButton[] menu = new RowButton[homeNames.length];
         menu[0] = play;
-        int[] menuLabels = {R.string.launcher_start, R.string.launcher_graphics,
-                R.string.launcher_controls, R.string.launcher_options, R.string.launcher_exit};
+        int itemH = u(92);
+        int itemStep = u(104);
         for (int i = 0; i < menu.length; i++) {
             if (menu[i] == null) menu[i] = new RowButton(RowButton.MENU);
-            menu[i].setRow(getString(menuLabels[i]).toUpperCase(Locale.getDefault()), null, null);
+            menu[i].setRow(homeNames[i], null, null);
             registerRow(SCREEN_HOME, menu[i]);
-            place(home, menu[i], contentX, u(378 + i * 138), contentW, u(122));
+            place(home, menu[i], contentX, menuStartY + i * itemStep, homeColW, itemH);
         }
         menu[1].setOnClickListener(v -> showScreen(SCREEN_GRAPHICS));
-        menu[2].setOnClickListener(v -> showScreen(SCREEN_CONTROLS));
-        menu[3].setOnClickListener(v -> showScreen(SCREEN_OPTIONS));
-        menu[4].setOnClickListener(v -> finish());
+        menu[2].setOnClickListener(v -> showScreen(SCREEN_EFFECTS));
+        menu[3].setOnClickListener(v -> showScreen(SCREEN_PERFORMANCE));
+        menu[4].setOnClickListener(v -> showScreen(SCREEN_CONTROLS));
+        menu[5].setOnClickListener(v -> showScreen(SCREEN_OPTIONS));
+        menu[6].setOnClickListener(v -> finish());
         screenRoots[SCREEN_HOME] = home;
-        place(root, home, 0, 0, panelW, screenH);
+        place(root, home, 0, 0, screenW, screenH);
 
-        // ---- GRAPHICS: gold heading image replaces the title, scrollable ----
+        // ---- GRAPHICS: Direct-select chips (no blind tap-cycling) ----
         LinearLayout gfxPage = new LinearLayout(this);
         gfxPage.setOrientation(LinearLayout.VERTICAL);
-        gfxPage.addView(sectionLabel(R.string.sec_graphics));
-        addFeature(gfxPage, SCREEN_GRAPHICS, presetBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, resBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, aaBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, motionBlurBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, dofBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, fpsBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, winfgBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, upscaleBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, sharpenBtn);
-        gfxPage.addView(sectionLabel(R.string.sec_gfx_compress));
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxScaleBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxTexBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxShadowBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxContactBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxAoBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxAnisoBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxCasBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxVolBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxTessBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxSsrBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, gfxLodBtn);
-        gfxPage.addView(sectionLabel(R.string.sec_perf));
-        addFeature(gfxPage, SCREEN_GRAPHICS, perfAsyncBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, perfAffinityBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, perfLatencyBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, perfCacheBtn);
-        gfxPage.addView(sectionLabel(R.string.sec_vulkan));
-        addFeature(gfxPage, SCREEN_GRAPHICS, drvBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, importDrvBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, removeDrvBtn);
-        addFeature(gfxPage, SCREEN_GRAPHICS, hudBtn);
-        FrameLayout graphics = innerScreen(SCREEN_GRAPHICS, gfxPage, screenH, true);
+        addChipRow(gfxPage, "Graphics Preset",
+                new String[]{"Low", "Balanced", "High"},
+                new String[]{"low", "balanced", "high"},
+                () -> getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PRESET, defaultPreset()),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PRESET, val).apply();
+                    updateSettingButtons();
+                });
+        {
+            int[] panel = panelSize(this);
+            String[] modes = RenderRes.resModes(panel[0], panel[1]);
+            String[] labels = new String[modes.length];
+            for (int i = 0; i < modes.length; i++) {
+                int[] rs = RenderRes.renderSize(modes[i], panel[0], panel[1]);
+                labels[i] = "native".equals(modes[i]) ? ("Native (" + rs[0] + "x" + rs[1] + ")") : (rs[0] + "x" + rs[1]);
+            }
+            addChipRow(gfxPage, "Resolution", labels, modes,
+                    () -> currentResMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                    val -> {
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_RES, val).apply();
+                        updateSettingButtons();
+                    });
+        }
+        addChipRow(gfxPage, "Resolution Scale",
+                new String[]{"50%", "75%", "100%"},
+                new String[]{"50", "75", "100"},
+                () -> String.valueOf(getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_GFX_SCALE, 100)),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_GFX_SCALE, Integer.parseInt(val)).apply();
+                    updateSettingButtons();
+                });
+        addChipRow(gfxPage, "Frame Rate Target",
+                new String[]{"30 FPS", "60 FPS", "90 FPS", "120 FPS"},
+                new String[]{"30", "60", "90", "120"},
+                () -> String.valueOf(fpsCap(getSharedPreferences(PREFS, MODE_PRIVATE))),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_FPS, Integer.parseInt(val)).apply();
+                    updateSettingButtons();
+                });
+        addChipRow(gfxPage, "Upscaling",
+                new String[]{"Off", "SGSR 1.0", "FSR 1.0"},
+                new String[]{"off", "sgsr1", "fsr1"},
+                () -> upscaleMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_UPSCALE, val).apply();
+                    updateSettingButtons();
+                });
+        addChipRow(gfxPage, "Sharpening",
+                new String[]{"Low", "Default", "High"},
+                new String[]{"low", "default", "high"},
+                () -> sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_SHARPEN, val).apply();
+                    updateSettingButtons();
+                });
+        addChipRow(gfxPage, "Mip LOD Bias",
+                new String[]{"0.0", "+0.5", "+1.0", "+1.5", "+2.0", "+3.0"},
+                new String[]{"0.0", "0.5", "1.0", "1.5", "2.0", "3.0"},
+                () -> getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MIP_LOD_BIAS, "0.0"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MIP_LOD_BIAS, val).apply();
+                    updateSettingButtons();
+                });
+        FrameLayout graphics = innerScreen(SCREEN_GRAPHICS, gfxPage, screenH, "GRAPHICS");
         screenRoots[SCREEN_GRAPHICS] = graphics;
-        place(root, graphics, 0, 0, panelW, screenH);
+        place(root, graphics, 0, 0, screenW, screenH);
 
-        // ---- CONTROLS ----
+        // ---- EFFECTS: Dedicated screen, all visual effects in one clean 2-column grid ----
+        LinearLayout fxPage = new LinearLayout(this);
+        fxPage.setOrientation(LinearLayout.VERTICAL);
+        addChipRow(fxPage, "Anti-Aliasing",
+                new String[]{"Off", "SMAA", "TAA"},
+                new String[]{"off", "smaa", "taa"},
+                () -> aaMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_AA, val).apply();
+                    updateSettingButtons();
+                });
+        addTwoColGrid(fxPage, SCREEN_EFFECTS, new RowButton[]{
+                motionBlurBtn, dofBtn,
+                gfxTexBtn, gfxShadowBtn,
+                gfxContactBtn, gfxAoBtn,
+                gfxAnisoBtn, gfxCasBtn,
+                gfxVolBtn, gfxTessBtn,
+                gfxSsrBtn, gfxLodBtn
+        });
+        FrameLayout effects = innerScreen(SCREEN_EFFECTS, fxPage, screenH, "EFFECTS");
+        screenRoots[SCREEN_EFFECTS] = effects;
+        place(root, effects, 0, 0, screenW, screenH);
+
+        // ---- PERFORMANCE: Frame Gen, Vulkan Driver, CPU/Shader Tweaks, HUD ----
+        LinearLayout perfPage = new LinearLayout(this);
+        perfPage.setOrientation(LinearLayout.VERTICAL);
+        addTwoColGrid(perfPage, SCREEN_PERFORMANCE, new RowButton[]{
+                winfgBtn, hudBtn,
+                perfAsyncBtn, perfAffinityBtn,
+                perfLatencyBtn, perfCacheBtn
+        });
+        perfPage.addView(sectionLabel(R.string.sec_vulkan));
+        addTwoColGrid(perfPage, SCREEN_PERFORMANCE, new RowButton[]{
+                drvBtn, importDrvBtn,
+                removeDrvBtn, null
+        });
+        FrameLayout performance = innerScreen(SCREEN_PERFORMANCE, perfPage, screenH, "PERFORMANCE");
+        screenRoots[SCREEN_PERFORMANCE] = performance;
+        place(root, performance, 0, 0, screenW, screenH);
+
+        // ---- CONTROLS: Direct touch layout + options + live preview ----
         LinearLayout ctlPage = new LinearLayout(this);
         ctlPage.setOrientation(LinearLayout.VERTICAL);
-        addFeature(ctlPage, SCREEN_CONTROLS, gamepadBtn);
-        addFeature(ctlPage, SCREEN_CONTROLS, touchBtn);
-        addFeature(ctlPage, SCREEN_CONTROLS, padCustomizeBtn);
-        addFeature(ctlPage, SCREEN_CONTROLS, padPopupBtn);
-        addFeature(ctlPage, SCREEN_CONTROLS, resetPadBtn);
+        addChipRow(ctlPage, "Touch Layout",
+                new String[]{"Classic", "Native"},
+                new String[]{TOUCH_LAYOUT_CLASSIC, TOUCH_LAYOUT_NATIVE},
+                () -> touchLayout(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_TOUCH_LAYOUT, val).apply();
+                    updateSettingButtons();
+                });
+        addTwoColGrid(ctlPage, SCREEN_CONTROLS, new RowButton[]{
+                gamepadBtn, padCustomizeBtn,
+                padPopupBtn, resetPadBtn
+        });
         touchPreview = new PreviewView();
-        addBlock(ctlPage, touchPreview, 240);
-        FrameLayout controls = innerScreen(SCREEN_CONTROLS, ctlPage, screenH, false);
+        addBlock(ctlPage, touchPreview, 260);
+        FrameLayout controls = innerScreen(SCREEN_CONTROLS, ctlPage, screenH, "CONTROLS");
         screenRoots[SCREEN_CONTROLS] = controls;
-        place(root, controls, 0, 0, panelW, screenH);
+        place(root, controls, 0, 0, screenW, screenH);
 
-        // ---- OPTIONS: game data, HUD, AOT cache, logs, About ----
+        // ---- SETTINGS: Game Data, Cache, Logs (No About wall, no leftover GitHub link) ----
         LinearLayout optPage = new LinearLayout(this);
         optPage.setOrientation(LinearLayout.VERTICAL);
-        addFeature(optPage, SCREEN_OPTIONS, langBtn); // language first, like ROTTR
-        optPage.addView(sectionLabel(R.string.sec_game_data));
-        addFeature(optPage, SCREEN_OPTIONS, importBtn);
-        addFeature(optPage, SCREEN_OPTIONS, packBtn);
+        addTwoColGrid(optPage, SCREEN_OPTIONS, new RowButton[]{
+                importBtn, packBtn,
+                langBtn, clearJitBtn,
+                copyLogBtn, exportLogBtn
+        });
         addBlock(optPage, locationView, 0);
-        if (clearJitBtn != null) addFeature(optPage, SCREEN_OPTIONS, clearJitBtn);
-        optPage.addView(sectionLabel(R.string.sec_logs));
-        addFeature(optPage, SCREEN_OPTIONS, copyLogBtn);
-        addFeature(optPage, SCREEN_OPTIONS, exportLogBtn);
-        optPage.addView(sectionLabel(R.string.sec_about));
-        TextView aboutView = glassText(22, CREAM_DIM);
-        aboutView.setText(getString(R.string.about_text, BuildConfig.VERSION_NAME)
-                + "\n\n" + getString(R.string.build_info, BuildConfig.VERSION_NAME));
-        addBlock(optPage, aboutView, 0);
-        addFeature(optPage, SCREEN_OPTIONS, githubBtn);
-        addBlock(optPage, helpView, 0); // long paths/help last, approved rows first
-        FrameLayout options = innerScreen(SCREEN_OPTIONS, optPage, screenH, false);
+        FrameLayout options = innerScreen(SCREEN_OPTIONS, optPage, screenH, "SETTINGS");
         screenRoots[SCREEN_OPTIONS] = options;
-        place(root, options, 0, 0, panelW, screenH);
+        place(root, options, 0, 0, screenW, screenH);
 
         footer = new FooterView();
         place(root, footer, contentX, u(1092), contentW, u(104));
@@ -1824,31 +1909,183 @@ public class Launcher extends Activity {
     /** Approved inner screen: Graphics gold heading image, or title image
      *  + localized heading for Controls/Options; scroll area inside the
      *  same frame, footer stays fixed below it. */
-    private FrameLayout innerScreen(int screen, LinearLayout page, int screenH, boolean graphics) {
-        FrameLayout f = new FrameLayout(this);
-        int scrollTop;
-        if (graphics) {
-            TextView h = uiText(84, GOLD);
-            h.setText(getString(R.string.launcher_graphics).toUpperCase(Locale.getDefault()));
-            h.setLetterSpacing(0.05f);
-            h.setShadowLayer(u(8), 0, u(4), Color.argb(220, 50, 26, 0));
-            place(f, h, contentX, u(76), contentW, u(130));
-            TextView sub = uiText(30, CYAN);
-            sub.setText(R.string.launcher_port_subtitle);
-            sub.setLetterSpacing(0.08f);
-            place(f, sub, contentX + u(4), u(212), contentW, u(50));
-            scrollTop = u(280);
-        } else {
-            boolean controls = screen == SCREEN_CONTROLS;
-            TextView h = uiText(76, controls ? CYAN : GOLD);
-            h.setText(getString(controls ? R.string.launcher_controls : R.string.launcher_options)
-                            .toUpperCase(Locale.getDefault()));
-            h.setLetterSpacing(0.05f);
-            h.setShadowLayer(u(7), 0, u(3), controls
-                    ? Color.argb(180, 0, 120, 130) : Color.argb(200, 90, 50, 0));
-            place(f, h, contentX, u(84), contentW, u(116));
-            scrollTop = u(220);
+    private android.graphics.Bitmap loadTransparentLogo() {
+        try {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+            android.graphics.Bitmap src = android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.sekiro_logo, o);
+            if (src == null) return null;
+            int w = src.getWidth(), h = src.getHeight();
+            int[] px = new int[w * h];
+            src.getPixels(px, 0, w, 0, 0, w, h);
+            int minX = w, minY = h, maxX = 0, maxY = 0;
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    int c = px[row + x];
+                    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                    int mx = Math.max(r, Math.max(g, b));
+                    float a = (mx - 14f) / 76f;
+                    if (a <= 0f) { px[row + x] = 0; continue; }
+                    if (a > 1f) a = 1f;
+                    float sa = Math.max(a, 0.12f);
+                    int nr = Math.min(255, Math.round(r / sa));
+                    int ng = Math.min(255, Math.round(g / sa));
+                    int nb = Math.min(255, Math.round(b / sa));
+                    int na = Math.round(a * 255f);
+                    px[row + x] = (na << 24) | (nr << 16) | (ng << 8) | nb;
+                    if (na > 8) {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            if (maxX <= minX || maxY <= minY) return null;
+            int x0 = Math.max(0, minX - 4), y0 = Math.max(0, minY - 4);
+            int cw = Math.min(w - x0, (maxX - x0) + 5);
+            int ch = Math.min(h - y0, (maxY - y0) + 5);
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(cw, ch, android.graphics.Bitmap.Config.ARGB_8888);
+            int[] cropped = new int[cw * ch];
+            for (int y = 0; y < ch; y++) System.arraycopy(px, (y0 + y) * w + x0, cropped, y * cw, cw);
+            out.setPixels(cropped, 0, cw, 0, 0, cw, ch);
+            src.recycle();
+            return out;
+        } catch (Throwable t) {
+            return null;
         }
+    }
+
+    private void addChipRow(LinearLayout page, String title, String[] labels, String[] values,
+            java.util.function.Supplier<String> getter, java.util.function.Consumer<String> setter) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(u(26), u(16), u(22), u(16));
+        card.setBackground(rounded(Color.argb(210, 22, 24, 32), Color.argb(60, 225, 185, 110), 14));
+
+        TextView lbl = uiText(30, CREAM);
+        lbl.setText(title);
+        card.addView(lbl, new LinearLayout.LayoutParams(u(420), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.setFocusable(false);
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setGravity(Gravity.CENTER_VERTICAL);
+        Button[] btns = new Button[labels.length];
+        for (int i = 0; i < labels.length; i++) {
+            final String v = values[i];
+            Button b = new Button(this);
+            b.setText(labels[i]);
+            b.setTypeface(uiFont);
+            b.setAllCaps(false);
+            b.setFocusable(false);
+            b.setMinHeight(0);
+            b.setMinimumHeight(0);
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(26));
+            b.setPadding(u(28), u(14), u(28), u(14));
+            b.setOnClickListener(view -> setter.accept(v));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) blp.leftMargin = u(14);
+            chips.addView(b, blp);
+            btns[i] = b;
+        }
+        hsv.addView(chips);
+        card.addView(hsv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.bottomMargin = u(14);
+        page.addView(card, clp);
+
+        chipRefreshes.add(() -> {
+            String cur = getter.get();
+            for (int i = 0; i < btns.length; i++) {
+                boolean active = values[i].equals(cur);
+                btns[i].setTextColor(active ? Color.rgb(255, 245, 225) : CREAM_DIM);
+                btns[i].setBackground(rounded(
+                        active ? Color.argb(240, 198, 84, 22) : Color.argb(190, 32, 35, 46),
+                        active ? GOLD : Color.argb(70, 180, 175, 165), 10));
+            }
+        });
+    }
+
+    private void addTwoColGrid(LinearLayout page, int screen, RowButton[] items) {
+        for (int i = 0; i < items.length; i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            RowButton left = items[i];
+            RowButton right = (i + 1 < items.length) ? items[i + 1] : null;
+            if (left != null) {
+                registerRow(screen, left);
+                LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, u(96), 1f);
+                llp.rightMargin = u(10);
+                row.addView(left, llp);
+            }
+            if (right != null) {
+                registerRow(screen, right);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, u(96), 1f);
+                rlp.leftMargin = u(10);
+                row.addView(right, rlp);
+            } else {
+                View spacer = new View(this);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, u(96), 1f);
+                slp.leftMargin = u(10);
+                row.addView(spacer, slp);
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = u(14);
+            page.addView(row, lp);
+        }
+    }
+
+    private FrameLayout innerScreen(int screen, LinearLayout page, int screenH, String titleText) {
+        FrameLayout f = new FrameLayout(this);
+        TextView h = uiText(56, GOLD);
+        h.setText(titleText);
+        h.setLetterSpacing(0.08f);
+        h.setShadowLayer(u(6), 0, u(3), Color.argb(200, 30, 16, 0));
+        place(f, h, contentX, u(42), u(520), u(86));
+
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        String[] tabNames = {"GRAPHICS", "EFFECTS", "PERFORMANCE", "CONTROLS", "SETTINGS"};
+        int[] tabScreens = {SCREEN_GRAPHICS, SCREEN_EFFECTS, SCREEN_PERFORMANCE, SCREEN_CONTROLS, SCREEN_OPTIONS};
+        for (int i = 0; i < tabNames.length; i++) {
+            final int target = tabScreens[i];
+            boolean cur = (target == screen);
+            Button tb = new Button(this);
+            tb.setText(tabNames[i]);
+            tb.setTypeface(uiFont);
+            tb.setAllCaps(true);
+            tb.setFocusable(false);
+            tb.setMinHeight(0);
+            tb.setMinimumHeight(0);
+            tb.setMinWidth(0);
+            tb.setMinimumWidth(0);
+            tb.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(22));
+            tb.setPadding(u(22), u(12), u(22), u(12));
+            tb.setTextColor(cur ? Color.rgb(255, 245, 225) : CREAM_DIM);
+            tb.setBackground(rounded(
+                    cur ? Color.argb(235, 198, 84, 22) : Color.argb(175, 24, 26, 36),
+                    cur ? GOLD : Color.argb(60, 200, 180, 140), 10));
+            tb.setOnClickListener(v -> showScreen(target));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) tlp.leftMargin = u(10);
+            tabs.addView(tb, tlp);
+        }
+        place(f, tabs, contentX + u(460), u(46), contentW - u(460), u(78));
+
+        int scrollTop = u(150);
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(false);
         sv.setVerticalScrollBarEnabled(true);

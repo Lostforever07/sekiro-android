@@ -1407,7 +1407,7 @@ uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
 static void WaitForSingleObject_(CPU *c) { uint64_t h = A(0);
     /* Sampled: per-frame INFINITE waits flooded runtime.log (13k lines in
      * one export tail) and truncated away the input/dispatch lines. */
-    if (AU(1) == 0xFFFFFFFFu) { static unsigned nlog; if (nlog < 50 || nlog % 5000 == 0) w64_log("[wait] WaitForSingleObject h=%#llx INFINITE from %#llx (#%u)", (unsigned long long)h, (unsigned long long)rd64(c->rsp), nlog); nlog++; }
+    if (AU(1) == 0xFFFFFFFFu) { static unsigned nlog; if (nlog < 20 || (getenv("W64_WAIT_LOG") && nlog % 5000 == 0)) w64_log("[wait] WaitForSingleObject h=%#llx INFINITE from %#llx (#%u)", (unsigned long long)h, (unsigned long long)rd64(c->rsp), nlog); nlog++; }
     RET(w64_wait_objs(1, &h, 0, AU(1))); }
 static void WaitForSingleObjectEx_(CPU *c) { uint64_t h = A(0); RET(w64_wait_objs(1, &h, 0, AU(1))); }
 static void WaitForMultipleObjects_(CPU *c)
