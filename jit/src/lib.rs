@@ -91,6 +91,13 @@ impl JitEngine {
         if (0xE5E3_0000..0xE5E3_0000 + 0x8_0000).contains(&target) {
             return None;
         }
+        if let CompileOutcome::Ok(hit) = self.compile_target_outcome(target) {
+            let n = self.aot_miss_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 50 {
+                eprintln!("[aot] compiled unharvested target=0x{target:x} miss#{n} (cached)");
+            }
+            return Some(hit);
+        }
         let n = self.aot_miss_count.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 {
             eprintln!("[aot] MISS unharvested target=0x{target:x} miss#{n} (AOT-only, no JIT fallback)");
@@ -402,7 +409,7 @@ pub unsafe extern "C" fn w64_jit_add_image(
     let eng = engine();
     let mut pe = MappedPe::from_memory(image_base, image_bytes, image_size);
     pe.runtime_entry_va = runtime_entry;
-    // cacheable stays false: see compile_target_outcome (exe-keyed cache file).
+    pe.cacheable = true; // Fixed-base Sekiro companion DLLs share the persistent disk cache.
     let targets: Vec<u64> = if eng.aot_locked.load(Ordering::Acquire) {
         pe.harvest_targets()
     } else {
