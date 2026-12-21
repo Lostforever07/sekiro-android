@@ -324,24 +324,9 @@ pub unsafe extern "C" fn w64_jit_set_eh_hook(eh_call_fn: *mut c_void) {
     memory::EH_CALL_HOOK.store(eh_call_fn, Ordering::Release);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn w64_jit_init(
-    image_base: u64,
-    image_bytes: *const u8,
-    image_size: usize,
-    cache_dir: *const c_char,
-    runtime_entry: u64,
-) -> i32 {
-    if image_bytes.is_null() || image_size == 0 {
-        return -1;
-    }
-    let eng = engine();
-    let mut pe = MappedPe::from_memory(image_base, image_bytes, image_size);
-    pe.runtime_entry_va = runtime_entry;
-    pe.cacheable = true;
-    let pe_slice = core::slice::from_raw_parts(image_bytes, image_size);
-    /* Hash the first executable (.text) section only so runtime IAT patching with
-     * host ASLR data-import addresses never invalidates the persistent disk cache. */
+static CLEAN_PE_SHA16: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn compute_pe_sha16(pe_slice: &[u8]) -> String {
     let mut hash_slice = pe_slice;
     if pe_slice.len() >= 0x40 {
         let pe_off = u32::from_le_bytes([pe_slice[0x3c], pe_slice[0x3d], pe_slice[0x3e], pe_slice[0x3f]]) as usize;
@@ -365,7 +350,42 @@ pub unsafe extern "C" fn w64_jit_init(
             }
         }
     }
-    let pe_sha16 = sha256::sha256_hex_prefix(hash_slice, 8);
+    sha256::sha256_hex_prefix(hash_slice, 8)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_prepare_hash(image_bytes: *const u8, image_size: usize) {
+    if image_bytes.is_null() || image_size == 0 { return; }
+    let pe_slice = std::slice::from_raw_parts(image_bytes, image_size);
+    let h = compute_pe_sha16(pe_slice);
+    if let Ok(mut g) = CLEAN_PE_SHA16.lock() {
+        *g = Some(h);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_init(
+    image_base: u64,
+    image_bytes: *const u8,
+    image_size: usize,
+    cache_dir: *const c_char,
+    runtime_entry: u64,
+) -> i32 {
+    if image_bytes.is_null() || image_size == 0 {
+        return -1;
+    }
+    let eng = engine();
+    let mut pe = MappedPe::from_memory(image_base, image_bytes, image_size);
+    pe.runtime_entry_va = runtime_entry;
+    pe.cacheable = true;
+    let pe_slice = core::slice::from_raw_parts(image_bytes, image_size);
+    /* Hash the first executable (.text) section only so runtime IAT patching with
+     * host ASLR data-import addresses never invalidates the persistent disk cache. */
+    let pe_sha16 = CLEAN_PE_SHA16
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(|| compute_pe_sha16(pe_slice));
 
     eng.nt_table.clear();
     let cache_dir_str = if !cache_dir.is_null() {

@@ -70,6 +70,7 @@ public class Launcher extends Activity {
     static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
+    static final String PREF_CLOTH_OFF = "cloth_physics_off"; // "0" on | "1" off
     static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
     static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
     private final java.util.List<Runnable> uiRowRefreshers = new java.util.ArrayList<>();
@@ -1895,6 +1896,19 @@ public class Launcher extends Activity {
                 getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "100"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GRASS_MODE, val).apply();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(spdCard, "Cloth physics",
+            () -> "1".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "0"))
+                ? "Off (Fastest)" : "On (Default)",
+            "Disables Havok cloth simulation (cloak, robes, banners) for higher CPU FPS without recompiling cache.",
+            () -> showRadioDialog("Cloth physics",
+                new String[]{"Off (Fastest - no cloth sim)", "On (Default)"},
+                new String[]{"1", "0"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "0"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CLOTH_OFF, val).apply();
                     refreshUiRows();
                 }));
 

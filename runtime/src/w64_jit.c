@@ -78,6 +78,7 @@ _Static_assert(offsetof(SeCpu, mxcsr) == 500, "SeCpu.mxcsr offset mismatch");
 
 /* Rust exports from jit/src/lib.rs */
 extern void w64_jit_set_eh_hook(void *eh_call_fn);
+extern void w64_jit_prepare_hash(const uint8_t *image_bytes, size_t image_size);
 extern int32_t w64_jit_init(uint64_t image_base, const uint8_t *image_bytes, size_t image_size, const char *cache_dir, uint64_t runtime_entry);
 extern int32_t w64_jit_add_image(uint64_t image_base, const uint8_t *image_bytes, size_t image_size, uint64_t runtime_entry);
 extern int32_t w64_jit_call(SeCpu *c, uint64_t target);
@@ -268,6 +269,33 @@ static void sekiro_patch_grass(uint64_t base, size_t img_size)
     mprotect((void *)page, len, PROT_READ | PROT_EXEC);
 }
 
+static void sekiro_patch_cloth(uint64_t base, size_t img_size)
+{
+    const char *cm = getenv("W64_CLOTH_OFF");
+    if (!cm || strcmp(cm, "1") != 0) return;
+    const uint32_t rva = 0x1046d10;
+    if ((size_t)rva + 16 > img_size) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
+    static const uint8_t k_orig[11] = {
+        0x48,0x8b,0xc1, 0x48,0x8b,0x49,0x20, 0x48,0xff,0x60,0x28
+    };
+    if (memcmp(p, k_orig, 11) != 0) {
+        fprintf(stderr, "[gfx-patch] skip Cloth rva=0x%x (pattern mismatch)\n", rva);
+        return;
+    }
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+    size_t len = (((uintptr_t)p + 16) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[gfx-patch] mprotect rw failed for Cloth\n");
+        return;
+    }
+    p[0] = 0xc3;
+    mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    fprintf(stderr, "[gfx-patch] CLOTH OFF rva=0x%x\n", rva);
+}
+
 static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
 {
     const char *preset = getenv("W64_GFX_PRESET");
@@ -295,15 +323,18 @@ int w64_jit_setup(const char *userdir)
     char cdir[1200];
     snprintf(cdir, sizeof cdir, "%s/aot_cache", userdir && *userdir ? userdir : ".");
     mkdir(cdir, 0777);
+    /* Hash clean PE first so <pe_sha16> stays constant, then patch BEFORE
+     * w64_jit_init so AOT precompiles the bypassed patched functions cleanly. */
+    w64_jit_prepare_hash((const uint8_t *)(uintptr_t)g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_cloth(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir, g_mods[0].entry) != 0) {
         w64_log("[jit] w64_jit_init failed");
         return -1;
     }
-    /* Patch AFTER w64_jit_init so <pe_sha16> cache hash stays constant. */
-    sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
-    sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
     for (int i = 1; i < g_nmods; i++) {
         if (w64_jit_add_image(g_mods[i].base, (const uint8_t *)(uintptr_t)g_mods[i].base,
                               (size_t)g_mods[i].size, g_mods[i].entry) != 0) {
