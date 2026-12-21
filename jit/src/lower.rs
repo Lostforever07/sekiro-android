@@ -965,7 +965,7 @@ pub(crate) fn mf_trusted() -> MachMemFlags {
 /// Unaligned non-trapping flags for 128-bit XMM loads/stores in `SeCpu.xmm` (offset 152 is 8-byte aligned).
 #[inline]
 pub(crate) fn mf_xmm() -> MachMemFlags {
-    Machcranelift_codegen::ir::MemFlags::new().with_notrap()
+    MachMemFlags::new().with_notrap()
 }
 
 /// Map an iced-x86 GPR to `(reg_index 0..16, width_bytes 1|2|4|8, is_high_byte)`.
@@ -1794,7 +1794,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let new_rsp = self.b.ins().iadd_imm(rsp, -8);
         self.b.ins().store(mf, new_rsp, self.cpu, 32);
         let res_v = self.b.ins().iconst(types::I64, resume_pc as i64);
-        self.b.ins().store(MemFlags::new(), res_v, new_rsp, 0);
+        self.b.ins().store(MachMemFlags::new(), res_v, new_rsp, 0);
         let depth_inc = self.b.ins().iadd_imm(depth, 1);
         self.b.ins().store(mf, depth_inc, self.cpu, 456);
 
