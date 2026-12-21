@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
+pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT8";
 // v7: on-device precompiled AOT (logical-function bounds + complete
 // harvest closure + runtime entry + LDAPR in-memory rewrite), in the new
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 7;
+pub const CACHE_VERSION: u32 = 8;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
