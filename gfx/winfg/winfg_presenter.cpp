@@ -1302,7 +1302,7 @@ VkResult VKAPI_CALL wrap_CreateSwapchainKHR(VkDevice dev,
   VkInstance owner = VK_NULL_HANDLE;
   if (auto it = g.device_instance.find(dev); it != g.device_instance.end()) owner = it->second;
   VkSurfaceCapabilitiesKHR caps{};
-  bool have_caps = false, fifo_ok = false;
+  bool have_caps = false, fifo_ok = false, fifo_relaxed_ok = false;
   if (phys) {
     if (auto get = real_fn<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
             "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", owner))
@@ -1315,6 +1315,8 @@ VkResult VKAPI_CALL wrap_CreateSwapchainKHR(VkDevice dev,
       get(phys, ci->surface, &n, modes.data());
       fifo_ok = std::find(modes.begin(), modes.end(),
                           VK_PRESENT_MODE_FIFO_KHR) != modes.end();
+      fifo_relaxed_ok = std::find(modes.begin(), modes.end(),
+                                  VK_PRESENT_MODE_FIFO_RELAXED_KHR) != modes.end();
     }
   }
   const VkImageUsageFlags kNeed = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -1341,7 +1343,9 @@ VkResult VKAPI_CALL wrap_CreateSwapchainKHR(VkDevice dev,
     } else {
       copy.minImageCount = want;
       copy.imageUsage |= kNeed;  // never STORAGE/SAMPLED on the swapchain
-      if (fifo_ok) copy.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+      if (fifo_ok)
+        copy.presentMode = fifo_relaxed_ok ? VK_PRESENT_MODE_FIFO_RELAXED_KHR
+                                           : VK_PRESENT_MODE_FIFO_KHR;
     }
   }
   if (up_augment) {
@@ -1358,6 +1362,7 @@ VkResult VKAPI_CALL wrap_CreateSwapchainKHR(VkDevice dev,
   uint32_t modes_count = 0;
   const VkPresentModeKHR* modes_saved = nullptr;
   static const VkPresentModeKHR kFifo = VK_PRESENT_MODE_FIFO_KHR;
+  static const VkPresentModeKHR kFifoRelaxed = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
   if (augment && fifo_ok)
     for (auto* p = const_cast<VkBaseOutStructure*>(
              static_cast<const VkBaseOutStructure*>(copy.pNext));
@@ -1367,7 +1372,7 @@ VkResult VKAPI_CALL wrap_CreateSwapchainKHR(VkDevice dev,
         modes_count = modes->presentModeCount;
         modes_saved = modes->pPresentModes;
         modes->presentModeCount = 1;
-        modes->pPresentModes = &kFifo;
+        modes->pPresentModes = fifo_relaxed_ok ? &kFifoRelaxed : &kFifo;
       }
   bool any_augment = augment || up_augment;
   VkResult r = create_sc(dev, any_augment ? &copy : ci, alloc, out);

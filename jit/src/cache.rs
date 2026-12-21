@@ -244,10 +244,18 @@ fn load_cache_file(
                 if patch_relocs(&mut code_buf, &relocs).is_err() {
                     break;
                 }
+                let is_gfx_cb = matches!(
+                    va,
+                    0x140f7d950 | 0x140f7d9f0 | 0x140f7da00 | 0x140f7da50
+                        | 0x140f7da60 | 0x140f7da80 | 0x140f7dac0 | 0x140f7dae0
+                );
+                valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
+                if is_gfx_cb {
+                    continue;
+                }
                 pending_bytes += code_buf.len();
                 pending_meta.push((va, flags));
                 pending_code.push(code_buf);
-                valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
                 if pending_bytes >= 16 * 1024 * 1024 {
                     if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
                         return (false, loaded, 0);

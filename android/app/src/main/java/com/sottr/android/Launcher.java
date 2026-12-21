@@ -1865,16 +1865,16 @@ public class Launcher extends Activity {
 
         addSettingRow(spdCard, "CPU speed (TSO)",
             () -> {
-                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "1");
+                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3");
                 if ("3".equals(t)) return "Strict (Safest, slowest)";
                 if ("2".equals(t)) return "Balanced";
                 return "Smart (Fastest)";
             },
             "Smart removes extra ARM64 memory barriers for higher base FPS. First boot builds its cache once.",
             () -> showRadioDialog("CPU speed (TSO)",
-                new String[]{"Smart (Fastest - recommended)", "Balanced (Smart + store barriers)", "Strict (Safest - slowest)"},
+                new String[]{"Smart (Fastest - experimental, may crash)", "Balanced (Smart + store barriers)", "Strict (Safest - recommended)"},
                 new String[]{"1", "2", "3"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "1"),
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CPU_TSO, val).apply();
                     refreshUiRows();

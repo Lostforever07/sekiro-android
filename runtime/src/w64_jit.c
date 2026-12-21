@@ -11,7 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* ---- exact C ABI matching jit/src/cpu.rs ---- */
 #define SE_OK 0
@@ -203,6 +206,47 @@ static int32_t w64_jit_eh_call(SeCpu *sc, uint64_t func_va, SeNtFn64 func)
     }
 }
 
+
+static void sekiro_patch_cb_off(uint64_t base, size_t img_size, uint32_t rva, const char *name)
+{
+    if (rva + 9 > img_size) return;
+    static const uint8_t k_expect[9] = { 0x41, 0x80, 0x38, 0x00, 0x0f, 0x95, 0xc0, 0x88, 0x02 };
+    uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
+    if (memcmp(p, k_expect, 9) != 0) {
+        w64_log("[gfx-patch] skip %s rva=0x%x (pattern mismatch)", name, rva);
+        return;
+    }
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+    size_t len = (((uintptr_t)p + 9) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
+        w64_log("[gfx-patch] mprotect rw failed for %s", name);
+        return;
+    }
+    p[4] = 0x31; p[5] = 0xc0; p[6] = 0x90;
+    mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    w64_log("[gfx-patch] TRUE OFF %s rva=0x%x", name, rva);
+}
+
+static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
+{
+    const char *preset = getenv("W64_GFX_PRESET");
+    const char *e_cgfx = getenv("W64_CUSTOM_GFX");
+    if (!preset || strcmp(preset, "custom") != 0 || !e_cgfx || !*e_cgfx) return;
+    int cv[13] = {1,1,0,0,0,1,1,1,1,1,1,1,0};
+    if (sscanf(e_cgfx, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+               &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
+               &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) != 13) return;
+    if (cv[1]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da50, "AA");
+    if (cv[3]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7dae0, "DOF");
+    if (cv[4]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da00, "MotionBlur");
+    if (cv[5]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da80, "Shadows");
+    if (cv[9]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
+    if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
+    if (cv[11] == 0) sekiro_patch_cb_off(base, img_size, 0xf7da60, "Shaders");
+}
+
 static int g_jit_ready;
 
 int w64_jit_setup(const char *userdir)
@@ -211,6 +255,7 @@ int w64_jit_setup(const char *userdir)
     char cdir[1200];
     snprintf(cdir, sizeof cdir, "%s/aot_cache", userdir && *userdir ? userdir : ".");
     mkdir(cdir, 0777);
+    sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir, g_mods[0].entry) != 0) {
