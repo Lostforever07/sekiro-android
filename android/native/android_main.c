@@ -1026,9 +1026,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         /* Write real Sekiro GraphicsConfig.xml (UTF-16LE with BOM) into W64_SAVEDIR */
         const char *sd = getenv("W64_SAVEDIR");
         if (sd && *sd) {
-            int is_low = strcmp(preset, "low") == 0;
-            int is_high = strcmp(preset, "high") == 0;
-            const char *base = is_low ? "LOW" : (is_high ? "HIGH" : "MEDIUM");
+            int is_low = (strcmp(preset, "low") == 0 || strcmp(preset, "performance") == 0);
+            int is_high = (strcmp(preset, "high") == 0 || strcmp(preset, "original") == 0);
+            int is_max = strcmp(preset, "max") == 0;
+            const char *base = is_low ? "LOW" : (is_max ? "MAX" : (is_high ? "HIGH" : "MEDIUM"));
             const char *e_tex = getenv("W64_GFX_TEX_LOW");
             const char *e_shd = getenv("W64_GFX_SHADOW_LOW");
             const char *e_ao  = getenv("W64_GFX_AO_OFF");
@@ -1061,6 +1062,34 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *q_aa  = (e_aa  && strcmp(e_aa, "off") == 0) ? "OFF" : "ON";
             const char *q_mb  = (e_mb  && *e_mb  == '1') ? "MEDIUM" : "DISABLE";
             const char *q_dof = (e_dof && *e_dof == '1') ? "MEDIUM" : "DISABLE";
+            const char *e_cgfx = getenv("W64_CUSTOM_GFX");
+            if (strcmp(preset, "custom") == 0 && e_cgfx && *e_cgfx) {
+                int cv[13] = {1,1,0,0,0,1,1,1,1,1,1,1,0};
+                int parsed = sscanf(e_cgfx, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                    &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
+                    &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]);
+                if (parsed == 13) {
+                    const char *lv4[4] = {"DISABLE", "LOW", "MEDIUM", "HIGH"};
+                    const char *lv3[4] = {"LOW", "LOW", "MEDIUM", "HIGH"};
+                    for (int i = 0; i < 13; i++) {
+                        if (cv[i] < 0) cv[i] = 0;
+                        if (cv[i] > 3) cv[i] = 3;
+                    }
+                    q_tex = lv3[cv[0]];
+                    q_aa  = cv[1] == 0 ? "OFF" : "ON";
+                    q_ao  = lv4[cv[2]];
+                    q_dof = lv4[cv[3]];
+                    q_mb  = lv4[cv[4]];
+                    q_shd = lv3[cv[5]]; /* floor at LOW to avoid death-screen crash */
+                    q_lgt = lv3[cv[6]];
+                    q_fx  = lv3[cv[7]];
+                    q_lod = lv3[cv[8]];
+                    q_ref = lv3[cv[9]];
+                    q_wat = lv3[cv[10]];
+                    q_sha = lv3[cv[11]];
+                    q_vol = lv4[cv[12]];
+                }
+            }
             int rw = g_sw, rh = g_sh;
             char xml[2048];
             int n = snprintf(xml, sizeof xml,

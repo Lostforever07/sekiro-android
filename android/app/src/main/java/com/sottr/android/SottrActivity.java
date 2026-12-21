@@ -752,6 +752,11 @@ public class SottrActivity extends SDLActivity {
         int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : Launcher.fpsCap(prefs);
         if (fpsCap != 30 && fpsCap != 60 && fpsCap != 90 && fpsCap != 120) fpsCap = 60;
         nativeSetenv("W64_GFX_PRESET", preset);
+        String customGfx = prefs.getString(Launcher.PREF_CUSTOM_GFX, "");
+        nativeSetenv("W64_CUSTOM_GFX", customGfx != null ? customGfx : "");
+        String cpuTso = prefs.getString(Launcher.PREF_CPU_TSO, "1");
+        if (!"1".equals(cpuTso) && !"2".equals(cpuTso) && !"3".equals(cpuTso)) cpuTso = "1";
+        nativeSetenv("SE64_JIT_TSO", cpuTso);
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
         String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "");

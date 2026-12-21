@@ -69,6 +69,12 @@ public class Launcher extends Activity {
     static final String PREF_SHARPEN = "upscale_sharpen"; // low | default | high
     static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
+    static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
+    static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
+    private final java.util.List<Runnable> uiRowRefreshers = new java.util.ArrayList<>();
+    private void refreshUiRows() {
+        for (Runnable r : uiRowRefreshers) r.run();
+    }
     static final String PREF_LANG = "game_lang";   // game (unset) | Steam spelling
     static final String PREF_GFX_REAL_V1 = "gfx_real_v1";
     // 12 SOTTR Steam languages (exact spellings; no Dutch/Japanese).
@@ -1353,6 +1359,8 @@ public class Launcher extends Activity {
         currentScreen = screen;
         if (homeVignette != null) homeVignette.setVisibility(screen == SCREEN_HOME ? View.VISIBLE : View.GONE);
         if (innerBackdrop != null) innerBackdrop.setVisibility(screen != SCREEN_HOME ? View.VISIBLE : View.GONE);
+        if (footer != null) footer.setVisibility(screen == SCREEN_HOME ? View.VISIBLE : View.GONE);
+        refreshUiRows();
         if (screenRoots != null) {
             for (int i = 0; i < screenRoots.length; i++) {
                 if (screenRoots[i] != null) {
@@ -1680,11 +1688,11 @@ public class Launcher extends Activity {
                 showStatus(R.string.launcher_import_first);
             }
         });
-        String[] homeNames = {"PLAY", "GRAPHICS", "EFFECTS", "PERFORMANCE", "CONTROLS", "SETTINGS", "EXIT"};
+        String[] homeNames = {"PLAY", "PERFORMANCE", "CONTROLS", "STORAGE", "EXIT"};
         RowButton[] menu = new RowButton[homeNames.length];
         menu[0] = play;
-        int itemH = u(92);
-        int itemStep = u(104);
+        int itemH = u(106);
+        int itemStep = u(122);
         for (int i = 0; i < menu.length; i++) {
             if (menu[i] == null) menu[i] = new RowButton(RowButton.MENU);
             menu[i].setRow(homeNames[i], null, null);
@@ -1692,87 +1700,263 @@ public class Launcher extends Activity {
             place(home, menu[i], contentX, menuStartY + i * itemStep, homeColW, itemH);
         }
         menu[1].setOnClickListener(v -> showScreen(SCREEN_GRAPHICS));
-        menu[2].setOnClickListener(v -> showScreen(SCREEN_EFFECTS));
-        menu[3].setOnClickListener(v -> showScreen(SCREEN_PERFORMANCE));
-        menu[4].setOnClickListener(v -> showScreen(SCREEN_CONTROLS));
-        menu[5].setOnClickListener(v -> showScreen(SCREEN_OPTIONS));
-        menu[6].setOnClickListener(v -> finish());
+        menu[2].setOnClickListener(v -> showScreen(SCREEN_CONTROLS));
+        menu[3].setOnClickListener(v -> showScreen(SCREEN_OPTIONS));
+        menu[4].setOnClickListener(v -> finish());
         screenRoots[SCREEN_HOME] = home;
         place(root, home, 0, 0, screenW, screenH);
 
-        // ---- GRAPHICS: Direct-select chips (no blind tap-cycling) ----
+        // ---- PERFORMANCE: Obsidian + Antique Gold 2-column card layout ----
         LinearLayout gfxPage = new LinearLayout(this);
         gfxPage.setOrientation(LinearLayout.VERTICAL);
-        addChipRow(gfxPage, "Graphics Preset",
-                new String[]{"Low", "Balanced", "High"},
-                new String[]{"low", "balanced", "high"},
-                () -> getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PRESET, defaultPreset()),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PRESET, val).apply();
-                    updateSettingButtons();
-                });
-        {
-            int[] panel = panelSize(this);
-            String[] modes = RenderRes.resModes(panel[0], panel[1]);
-            String[] labels = new String[modes.length];
-            for (int i = 0; i < modes.length; i++) {
-                int[] rs = RenderRes.renderSize(modes[i], panel[0], panel[1]);
-                labels[i] = "native".equals(modes[i]) ? ("Native (" + rs[0] + "x" + rs[1] + ")") : (rs[0] + "x" + rs[1]);
-            }
-            addChipRow(gfxPage, "Resolution", labels, modes,
-                    () -> currentResMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+        gfxPage.setPadding(0, u(6), 0, u(28));
+
+        // Active GPU / Driver status banner pill
+        final TextView drvBanner = uiText(25, Color.rgb(230, 198, 122));
+        drvBanner.setPadding(u(26), u(16), u(26), u(16));
+        drvBanner.setBackground(rounded(Color.argb(232, 18, 28, 25), Color.argb(115, 230, 198, 122), 14));
+        uiRowRefreshers.add(() -> {
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            drvBanner.setText("GPU Driver:  " + driverLabel(sp));
+        });
+        LinearLayout.LayoutParams banLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        banLp.bottomMargin = u(20);
+        gfxPage.addView(drvBanner, banLp);
+
+        // Side-by-side 2-column row: PICTURE (left) + SPEED (right)
+        LinearLayout twoCol = new LinearLayout(this);
+        twoCol.setOrientation(LinearLayout.HORIZONTAL);
+        twoCol.setBaselineAligned(false);
+
+        LinearLayout leftCol = new LinearLayout(this);
+        leftCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout rightCol = new LinearLayout(this);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+
+        // PICTURE CARD
+        LinearLayout picCard = makeDarkCard(leftCol, "PICTURE");
+        addSettingRow(picCard, "Output resolution",
+            () -> {
+                int[] panel = panelSize(this);
+                int[] rs = RenderRes.renderSize(currentResMode(getSharedPreferences(PREFS, MODE_PRIVATE)), panel[0], panel[1]);
+                return rs[0] + " x " + rs[1];
+            },
+            "Sets game render resolution (exact 16:9). Applies on next launch.",
+            () -> {
+                int[] panel = panelSize(this);
+                String[] modes = RenderRes.resModes(panel[0], panel[1]);
+                String[] labels = new String[modes.length];
+                for (int i = 0; i < modes.length; i++) {
+                    int[] rs = RenderRes.renderSize(modes[i], panel[0], panel[1]);
+                    labels[i] = rs[0] + " x " + rs[1];
+                }
+                showRadioDialog("Output resolution", labels, modes,
+                    currentResMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
                     val -> {
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_RES, val).apply();
                         updateSettingButtons();
+                        refreshUiRows();
                     });
-        }
-addChipRow(gfxPage, "Frame Rate Target",
-                new String[]{"30 FPS", "60 FPS", "90 FPS", "120 FPS"},
-                new String[]{"30", "60", "90", "120"},
-                () -> String.valueOf(fpsCap(getSharedPreferences(PREFS, MODE_PRIVATE))),
+            });
+
+        addSettingRow(picCard, "Texture quality",
+            () -> {
+                SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+                String q = sp.getString(PREF_TEX_QUAL, "low");
+                if ("ultralow".equals(q)) return "Ultra Low (saves RAM)";
+                if ("medium".equals(q)) return "Medium";
+                if ("high".equals(q)) return "High";
+                return "Low";
+            },
+            "Controls texture detail and VRAM usage.",
+            () -> showRadioDialog("Texture quality",
+                new String[]{"Ultra Low (best for 8 GB RAM)", "Low", "Medium", "High"},
+                new String[]{"ultralow", "low", "medium", "high"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_TEX_QUAL, "low"),
                 val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_FPS, Integer.parseInt(val)).apply();
+                    String bias = "ultralow".equals(val) ? "2.0" : ("low".equals(val) ? "1.0" : "0.0");
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(PREF_TEX_QUAL, val)
+                        .putString(PREF_MIP_LOD_BIAS, bias)
+                        .apply();
                     updateSettingButtons();
-                });
-        addChipRow(gfxPage, "Upscaling",
-                new String[]{"Off", "SGSR 1.0", "FSR 1.0"},
-                new String[]{"off", "sgsr1", "fsr1"},
-                () -> upscaleMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                    refreshUiRows();
+                }));
+
+        addSettingRow(picCard, "Upscaler",
+            () -> {
+                String u = upscaleMode(getSharedPreferences(PREFS, MODE_PRIVATE));
+                if ("off".equals(u)) return "Off (Native)";
+                if ("fsr1".equals(u)) return "FSR 1.0";
+                return "SGSR 1.0 (Sharp, fast)";
+            },
+            "Spatial upscaling from render resolution to screen.",
+            () -> showRadioDialog("Upscaler",
+                new String[]{"SGSR 1.0 (sharp, fast, one pass)", "FSR 1.0 (sharp)", "Off (native)"},
+                new String[]{"sgsr1", "fsr1", "off"},
+                upscaleMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_UPSCALE, val).apply();
                     updateSettingButtons();
-                });
-        addChipRow(gfxPage, "Sharpening",
+                    refreshUiRows();
+                }));
+
+        addSettingRow(picCard, "Sharpening",
+            () -> {
+                String sh = sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE));
+                if ("low".equals(sh)) return "Low";
+                if ("high".equals(sh)) return "High";
+                return "Default";
+            },
+            "Edge sharpening strength for SGSR / FSR.",
+            () -> showRadioDialog("Sharpening",
                 new String[]{"Low", "Default", "High"},
                 new String[]{"low", "default", "high"},
-                () -> sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_SHARPEN, val).apply();
                     updateSettingButtons();
-                });
-        addChipRow(gfxPage, "Texture Quality",
-                new String[]{"Ultra Low", "Low", "Medium", "High"},
-                new String[]{"ultralow", "low", "medium", "high"},
-                () -> {
-                    android.content.SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-                    String q = p.getString(PREF_TEX_QUAL, "");
-                    if ("ultralow".equals(q) || "low".equals(q) || "medium".equals(q) || "high".equals(q)) return q;
-                    String pr = p.getString(PREF_PRESET, defaultPreset());
-                    if ("high".equals(pr)) return "high";
-                    if ("balanced".equals(pr)) return "medium";
-                    return "low";
-                },
+                    refreshUiRows();
+                }));
+
+        // SPEED CARD
+        LinearLayout spdCard = makeDarkCard(rightCol, "SPEED");
+        addSettingRow(spdCard, "Graphics Settings",
+            () -> {
+                String pr = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PRESET, defaultPreset());
+                if ("custom".equals(pr)) return "Custom (13 engine sliders)";
+                if ("max".equals(pr)) return "Max";
+                if ("high".equals(pr) || "original".equals(pr)) return "Original (High)";
+                if ("balanced".equals(pr)) return "Balanced";
+                return "Performance (Low)";
+            },
+            "Choose a preset or pick Custom for all 13 engine sliders.",
+            () -> showRadioDialog("Graphics Settings",
+                new String[]{"Max", "Original (High)", "Balanced", "Performance (Low)", "Custom..."},
+                new String[]{"max", "high", "balanced", "low", "custom"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PRESET, defaultPreset()),
                 val -> {
-                    String bias = "ultralow".equals(val) ? "2.0" : "low".equals(val) ? "1.0" : "0.0";
-                    boolean lowTex = "ultralow".equals(val) || "low".equals(val);
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                            .putString(PREF_TEX_QUAL, val)
-                            .putString(PREF_MIP_LOD_BIAS, bias)
-                            .putBoolean("gfx_tex_low", lowTex)
-                            .apply();
+                    if ("custom".equals(val)) {
+                        showCustomGraphicsDialog(() -> {
+                            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PRESET, "custom").apply();
+                            updateSettingButtons();
+                            refreshUiRows();
+                        });
+                    } else {
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PRESET, val).apply();
+                        updateSettingButtons();
+                        refreshUiRows();
+                    }
+                }));
+
+        addSettingRow(spdCard, "Frame rate cap",
+            () -> fpsCap(getSharedPreferences(PREFS, MODE_PRIVATE)) + " FPS",
+            "Target frame rate limit.",
+            () -> showRadioDialog("Frame rate cap",
+                new String[]{"30 FPS", "60 FPS", "90 FPS", "120 FPS"},
+                new String[]{"30", "60", "90", "120"},
+                String.valueOf(fpsCap(getSharedPreferences(PREFS, MODE_PRIVATE))),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_FPS, Integer.parseInt(val)).apply();
                     updateSettingButtons();
-                });
-        FrameLayout graphics = innerScreen(SCREEN_GRAPHICS, gfxPage, screenH, "GRAPHICS");
+                    refreshUiRows();
+                }));
+
+        addSettingRow(spdCard, "CPU speed (TSO)",
+            () -> {
+                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "1");
+                if ("3".equals(t)) return "Strict (Safest, slowest)";
+                if ("2".equals(t)) return "Balanced";
+                return "Smart (Fastest)";
+            },
+            "Smart removes extra ARM64 memory barriers for higher base FPS. First boot builds its cache once.",
+            () -> showRadioDialog("CPU speed (TSO)",
+                new String[]{"Smart (Fastest - recommended)", "Balanced (Smart + store barriers)", "Strict (Safest - slowest)"},
+                new String[]{"1", "2", "3"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "1"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CPU_TSO, val).apply();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(spdCard, "GPU driver",
+            () -> driverLabel(getSharedPreferences(PREFS, MODE_PRIVATE)),
+            "Select System or Turnip Vulkan driver, or install a custom .zip.",
+            this::showDriverDialog);
+
+        addSettingRow(spdCard, "Frame generation",
+            () -> {
+                SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+                String mVal = sp.getString(PREF_FG_MULT, sp.getBoolean(PREF_WINFG, false) ? "2" : "0");
+                if ("2".equals(mVal)) return "ZeroFG - On - 2x";
+                if ("3".equals(mVal)) return "ZeroFG - On - 3x";
+                if ("4".equals(mVal)) return "ZeroFG - On - 4x";
+                return "Off";
+            },
+            "ZeroFG 1.3.0 optical-flow frame generation (doubles smoothness).",
+            () -> {
+                SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+                String cur = sp.getString(PREF_FG_MULT, sp.getBoolean(PREF_WINFG, false) ? "2" : "0");
+                showRadioDialog("Frame generation (ZeroFG)",
+                    new String[]{"Off", "ZeroFG - 2x", "ZeroFG - 3x", "ZeroFG - 4x"},
+                    new String[]{"0", "2", "3", "4"},
+                    cur,
+                    val -> {
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_FG_MULT, val)
+                            .putBoolean(PREF_WINFG, !"0".equals(val))
+                            .apply();
+                        updateSettingButtons();
+                        refreshUiRows();
+                    });
+            });
+
+        LinearLayout.LayoutParams lColLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lColLp.rightMargin = u(16);
+        LinearLayout.LayoutParams rColLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rColLp.leftMargin = u(16);
+        twoCol.addView(leftCol, lColLp);
+        twoCol.addView(rightCol, rColLp);
+        gfxPage.addView(twoCol, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // COLLAPSIBLE ADVANCED DRAWER (hidden by default)
+        LinearLayout advHeader = new LinearLayout(this);
+        advHeader.setOrientation(LinearLayout.HORIZONTAL);
+        advHeader.setGravity(Gravity.CENTER_VERTICAL);
+        advHeader.setPadding(u(26), u(20), u(26), u(20));
+        advHeader.setBackground(rounded(Color.argb(228, 18, 28, 25), Color.argb(70, 230, 198, 122), 14));
+        TextView advTitle = uiText(26, Color.rgb(166, 179, 172));
+        advTitle.setText("ADVANCED");
+        advTitle.setLetterSpacing(0.10f);
+        advHeader.addView(advTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView advToggleTxt = uiText(25, Color.rgb(230, 198, 122));
+        advToggleTxt.setText("Show v");
+        advHeader.addView(advToggleTxt);
+        LinearLayout.LayoutParams advHlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        advHlp.topMargin = u(20);
+        gfxPage.addView(advHeader, advHlp);
+
+        final LinearLayout advBody = new LinearLayout(this);
+        advBody.setOrientation(LinearLayout.VERTICAL);
+        advBody.setVisibility(View.GONE);
+        advBody.setPadding(0, u(14), 0, 0);
+        addTwoColGrid(advBody, SCREEN_GRAPHICS, new RowButton[]{
+            hudBtn, perfAsyncBtn,
+            perfAffinityBtn, perfLatencyBtn,
+            perfCacheBtn
+        });
+        gfxPage.addView(advBody, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        advHeader.setOnClickListener(v -> {
+            boolean show = advBody.getVisibility() != View.VISIBLE;
+            advBody.setVisibility(show ? View.VISIBLE : View.GONE);
+            advToggleTxt.setText(show ? "Hide ^" : "Show v");
+        });
+
+        FrameLayout graphics = innerScreen(SCREEN_GRAPHICS, gfxPage, screenH, "PERFORMANCE");
         screenRoots[SCREEN_GRAPHICS] = graphics;
         place(root, graphics, 0, 0, screenW, screenH);
 
@@ -2227,6 +2411,296 @@ addChipRow(gfxPage, "Frame Rate Target",
         }
     }
 
+    private LinearLayout makeDarkCard(LinearLayout parent, String sectionTitle) {
+        TextView hdr = uiText(22, Color.rgb(166, 179, 172));
+        hdr.setText(sectionTitle);
+        hdr.setLetterSpacing(0.12f);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.leftMargin = u(10);
+        hlp.bottomMargin = u(10);
+        parent.addView(hdr, hlp);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(Color.argb(232, 19, 29, 26), Color.argb(85, 76, 98, 88), 18));
+        card.setPadding(u(8), u(6), u(8), u(6));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.bottomMargin = u(14);
+        parent.addView(card, clp);
+        return card;
+    }
+
+    private void addSettingRow(LinearLayout card, String title, java.util.function.Supplier<String> valGetter,
+            String desc, Runnable onClick) {
+        if (card.getChildCount() > 0) {
+            View div = new View(this);
+            div.setBackgroundColor(Color.argb(55, 166, 179, 172));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            dlp.leftMargin = u(20);
+            dlp.rightMargin = u(20);
+            card.addView(div, dlp);
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(u(22), u(20), u(22), u(20));
+        row.setOnClickListener(v -> onClick.run());
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView tvTitle = uiText(31, Color.rgb(242, 237, 226));
+        tvTitle.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        tvTitle.setText(title);
+        texts.addView(tvTitle);
+
+        final TextView tvVal = uiText(25, Color.rgb(230, 198, 122));
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = u(4);
+        texts.addView(tvVal, vlp);
+
+        if (desc != null && !desc.isEmpty()) {
+            TextView tvDesc = uiText(21, Color.rgb(154, 169, 162));
+            tvDesc.setText(desc);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dlp.topMargin = u(4);
+            texts.addView(tvDesc, dlp);
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView chev = uiText(32, Color.rgb(166, 179, 172));
+        chev.setText(">");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = u(16);
+        row.addView(chev, clp);
+
+        uiRowRefreshers.add(() -> tvVal.setText(valGetter.get()));
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void showRadioDialog(String title, String[] labels, String[] values, String currentVal,
+            java.util.function.Consumer<String> onSelect) {
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(u(34), u(28), u(34), u(22));
+        box.setBackground(rounded(Color.rgb(19, 30, 27), Color.argb(120, 230, 198, 122), 20));
+
+        TextView tvH = uiText(34, Color.rgb(242, 237, 226));
+        tvH.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        tvH.setText(title);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = u(18);
+        box.addView(tvH, hlp);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < labels.length; i++) {
+            final String v = values[i];
+            boolean sel = v.equals(currentVal);
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.HORIZONTAL);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setPadding(u(16), u(18), u(16), u(18));
+            item.setBackground(rounded(
+                sel ? Color.argb(120, 42, 62, 54) : Color.TRANSPARENT,
+                sel ? Color.argb(140, 230, 198, 122) : Color.TRANSPARENT, 12));
+
+            TextView dot = uiText(30, sel ? Color.rgb(230, 198, 122) : Color.rgb(130, 145, 138));
+            dot.setText(sel ? "(o)" : "( )");
+            item.addView(dot);
+
+            TextView tv = uiText(28, sel ? Color.rgb(248, 244, 234) : Color.rgb(206, 214, 210));
+            tv.setText(labels[i]);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.leftMargin = u(18);
+            item.addView(tv, tlp);
+
+            item.setOnClickListener(view -> {
+                if (holder[0] != null) holder[0].dismiss();
+                onSelect.accept(v);
+            });
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.bottomMargin = u(6);
+            list.addView(item, ilp);
+        }
+        sv.addView(list);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        box.addView(sv, svLp);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        Button cancel = new Button(this);
+        cancel.setText("Cancel");
+        cancel.setAllCaps(false);
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(26));
+        cancel.setTextColor(Color.rgb(230, 198, 122));
+        cancel.setBackgroundColor(Color.TRANSPARENT);
+        cancel.setOnClickListener(v -> { if (holder[0] != null) holder[0].dismiss(); });
+        actions.addView(cancel);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = u(12);
+        box.addView(actions, alp);
+
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setView(box).create();
+        holder[0] = dlg;
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dlg.show();
+    }
+
+    private void showDriverDialog() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        java.util.List<VulkanDriverManager.CustomDriver> list = VulkanDriverManager.list(this);
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        java.util.List<String> vals = new java.util.ArrayList<>();
+        labels.add("Auto (recommended)"); vals.add("auto");
+        labels.add("System (phone Vulkan driver)"); vals.add("system");
+        for (VulkanDriverManager.CustomDriver d : list) {
+            labels.add(d.name);
+            vals.add("custom:" + d.id);
+        }
+        labels.add("+ Install custom driver (.zip)..."); vals.add("__install__");
+        VulkanDriverManager.CustomDriver sel = VulkanDriverManager.findSelected(this, p);
+        if (sel != null) {
+            labels.add("- Remove selected (" + sel.name + ")"); vals.add("__remove__");
+        }
+        String cur = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+        showRadioDialog("GPU driver (applies on next launch)",
+            labels.toArray(new String[0]), vals.toArray(new String[0]), cur,
+            val -> {
+                if ("__install__".equals(val)) {
+                    pickDriver();
+                } else if ("__remove__".equals(val)) {
+                    VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
+                    if (cd != null) {
+                        VulkanDriverManager.remove(this, cd.id);
+                        p.edit().putString(VulkanDriverManager.PREF_DRIVER_MODE, "auto").apply();
+                        updateSettingButtons();
+                        refreshUiRows();
+                    }
+                } else {
+                    p.edit().putString(VulkanDriverManager.PREF_DRIVER_MODE, val).apply();
+                    updateSettingButtons();
+                    refreshUiRows();
+                }
+            });
+    }
+
+    private void showCustomGraphicsDialog(Runnable onSaved) {
+        final String[] names = {
+            "Texture filtering", "Anti-aliasing", "Ambient occlusion (SSAO)",
+            "Depth of field", "Motion blur", "Shadows", "Lighting", "Effects",
+            "Decals", "Reflections", "Water", "Shaders", "Volumetric effects"
+        };
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        final int[] vals = {1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1, 0};
+        String saved = p.getString(PREF_CUSTOM_GFX, "");
+        if (saved != null && !saved.isEmpty()) {
+            String[] parts = saved.split(",");
+            for (int i = 0; i < Math.min(13, parts.length); i++) {
+                try { vals[i] = Math.max(0, Math.min(3, Integer.parseInt(parts[i].trim()))); } catch (Exception ignored) {}
+            }
+        }
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(u(34), u(26), u(34), u(20));
+        box.setBackground(rounded(Color.rgb(19, 30, 27), Color.argb(120, 230, 198, 122), 20));
+
+        TextView tvH = uiText(34, Color.rgb(242, 237, 226));
+        tvH.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        tvH.setText("Custom graphics");
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = u(14);
+        box.addView(tvH, hlp);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            final TextView lbl = uiText(25, Color.rgb(236, 232, 222));
+            lbl.setText(names[idx] + ": " + vals[idx]);
+            list.addView(lbl);
+
+            android.widget.SeekBar sb = new android.widget.SeekBar(this);
+            sb.setMax(3);
+            sb.setProgress(vals[idx]);
+            sb.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.rgb(230, 198, 122)));
+            sb.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(230, 198, 122)));
+            sb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(64, 80, 74)));
+            sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(android.widget.SeekBar b, int prog, boolean fromUser) {
+                    vals[idx] = prog;
+                    lbl.setText(names[idx] + ": " + prog);
+                }
+                public void onStartTrackingTouch(android.widget.SeekBar b) {}
+                public void onStopTrackingTouch(android.widget.SeekBar b) {}
+            });
+            LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sblp.bottomMargin = u(14);
+            list.addView(sb, sblp);
+        }
+        sv.addView(list);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, u(660));
+        box.addView(sv, svLp);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        Button cancel = new Button(this);
+        cancel.setText("Cancel");
+        cancel.setAllCaps(false);
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(26));
+        cancel.setTextColor(Color.rgb(166, 179, 172));
+        cancel.setBackgroundColor(Color.TRANSPARENT);
+        cancel.setOnClickListener(v -> { if (holder[0] != null) holder[0].dismiss(); });
+
+        Button ok = new Button(this);
+        ok.setText("OK");
+        ok.setAllCaps(true);
+        ok.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        ok.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(26));
+        ok.setTextColor(Color.rgb(230, 198, 122));
+        ok.setBackgroundColor(Color.TRANSPARENT);
+        ok.setOnClickListener(v -> {
+            StringBuilder sbStr = new StringBuilder();
+            for (int i = 0; i < 13; i++) {
+                if (i > 0) sbStr.append(',');
+                sbStr.append(vals[i]);
+            }
+            p.edit().putString(PREF_CUSTOM_GFX, sbStr.toString()).apply();
+            if (holder[0] != null) holder[0].dismiss();
+            if (onSaved != null) onSaved.run();
+        });
+        actions.addView(cancel);
+        actions.addView(ok);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = u(10);
+        box.addView(actions, alp);
+
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setView(box).create();
+        holder[0] = dlg;
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dlg.show();
+    }
+
     private FrameLayout innerScreen(int screen, LinearLayout page, int screenH, String titleText) {
         FrameLayout f = new FrameLayout(this);
         Button backPill = new Button(this);
@@ -2254,33 +2728,58 @@ addChipRow(gfxPage, "Frame Rate Target",
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        String[] tabNames = {"GRAPHICS", "EFFECTS", "PERFORMANCE", "CONTROLS", "SETTINGS"};
-        int[] tabScreens = {SCREEN_GRAPHICS, SCREEN_EFFECTS, SCREEN_PERFORMANCE, SCREEN_CONTROLS, SCREEN_OPTIONS};
+        String[] tabNames = {"PERFORMANCE", "CONTROLS", "STORAGE"};
+        int[] tabScreens = {SCREEN_GRAPHICS, SCREEN_CONTROLS, SCREEN_OPTIONS};
         for (int i = 0; i < tabNames.length; i++) {
             final int target = tabScreens[i];
             boolean cur = (target == screen);
             Button tb = new Button(this);
             tb.setText(tabNames[i]);
-            tb.setTypeface(uiFont);
+            tb.setTypeface(uiFont, cur ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
             tb.setAllCaps(true);
             tb.setFocusable(false);
             tb.setMinHeight(0);
             tb.setMinimumHeight(0);
             tb.setMinWidth(0);
             tb.setMinimumWidth(0);
-            tb.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(22));
-            tb.setPadding(u(22), u(12), u(22), u(12));
-            tb.setTextColor(cur ? Color.rgb(255, 245, 225) : CREAM_DIM);
+            tb.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
+            tb.setPadding(u(28), u(14), u(28), u(14));
+            tb.setTextColor(cur ? Color.rgb(230, 198, 122) : Color.rgb(166, 179, 172));
             tb.setBackground(rounded(
-                    cur ? Color.argb(235, 198, 84, 22) : Color.argb(175, 24, 26, 36),
-                    cur ? GOLD : Color.argb(60, 200, 180, 140), 10));
+                    cur ? Color.argb(235, 26, 40, 36) : Color.argb(170, 14, 22, 20),
+                    cur ? Color.rgb(230, 198, 122) : Color.argb(55, 166, 179, 172), 12));
             tb.setOnClickListener(v -> showScreen(target));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) tlp.leftMargin = u(10);
+            if (i > 0) tlp.leftMargin = u(14);
             tabs.addView(tb, tlp);
         }
-        place(f, tabs, contentX + u(460), u(46), contentW - u(460), u(78));
+        Button playFab = new Button(this);
+        playFab.setText("PLAY");
+        playFab.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+        playFab.setAllCaps(true);
+        playFab.setFocusable(false);
+        playFab.setMinHeight(0);
+        playFab.setMinimumHeight(0);
+        playFab.setMinWidth(0);
+        playFab.setMinimumWidth(0);
+        playFab.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(25));
+        playFab.setPadding(u(32), u(14), u(32), u(14));
+        playFab.setTextColor(Color.rgb(15, 22, 19));
+        playFab.setBackground(rounded(Color.rgb(230, 198, 122), Color.rgb(245, 222, 162), 28));
+        playFab.setOnClickListener(v -> {
+            if (importer != null) return;
+            if (GameImporter.installed(gameDir(this))) startGame();
+            else {
+                showScreen(SCREEN_OPTIONS);
+                showStatus(R.string.launcher_import_first);
+            }
+        });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = u(22);
+        tabs.addView(playFab, plp);
+        place(f, tabs, contentX + u(440), u(44), contentW - u(440), u(82));
 
         int scrollTop = u(150);
         ScrollView sv = new ScrollView(this);
@@ -2292,7 +2791,7 @@ addChipRow(gfxPage, "Frame Rate Target",
         sv.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         screenScrolls[screen] = sv;
-        place(f, sv, contentX, scrollTop, contentW, screenH - scrollTop - u(24));
+        place(f, sv, contentX, scrollTop, contentW, Math.max(u(400), screenH - scrollTop - u(18)));
         f.setVisibility(View.GONE);
         return f;
     }
