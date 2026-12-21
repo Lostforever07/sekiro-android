@@ -258,22 +258,6 @@ static void sekiro_patch_grass(uint64_t base, size_t img_size)
     if (off) {
         p[0] = 0xc3;
         fprintf(stderr, "[gfx-patch] GRASS OFF rva=0x%x\n", rva);
-        const uint32_t mrva = 0xf96d10;
-        if ((size_t)mrva + 16 <= img_size) {
-            uint8_t *mp = (uint8_t *)(uintptr_t)(base + mrva);
-            static const uint8_t k_mgr[11] = {
-                0x48,0x8b,0xc1, 0x48,0x8b,0x49,0x18, 0x48,0xff,0x60,0x20
-            };
-            if (memcmp(mp, k_mgr, 11) == 0) {
-                uintptr_t mpage = (uintptr_t)mp & ~((uintptr_t)pgsz - 1);
-                size_t mlen = (((uintptr_t)mp + 16) - mpage + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
-                if (mprotect((void *)mpage, mlen, PROT_READ | PROT_WRITE) == 0) {
-                    mp[0] = 0xc3;
-                    mprotect((void *)mpage, mlen, PROT_READ | PROT_EXEC);
-                    fprintf(stderr, "[gfx-patch] GRASS_MGR OFF rva=0x%x\n", mrva);
-                }
-            }
-        }
     } else {
         static const uint8_t k_half[16] = {
             0x48,0x8b,0xc1, 0xa8,0x80, 0x74,0x01, 0xc3,
@@ -312,31 +296,35 @@ static void sekiro_patch_cloth(uint64_t base, size_t img_size)
     fprintf(stderr, "[gfx-patch] CLOTH OFF rva=0x%x\n", rva);
 }
 
-static void sekiro_patch_lod_world(uint64_t base, size_t img_size)
+static void sekiro_patch_draw_dist(uint64_t base, size_t img_size)
 {
-    const char *lm = getenv("W64_LOD_FREEZE");
-    if (!lm || strcmp(lm, "1") != 0) return;
-    const uint32_t rva = 0xf3bfa0;
-    if ((size_t)rva + 16 > img_size) return;
+    const char *e = getenv("W64_DRAW_DIST");
+    if (!e || !*e) return;
+    int lvl = atoi(e);
+    if (lvl <= 0) return;
+    if (lvl > 20) lvl = 20;
+    const uint64_t rva = 0x1150230ULL + 0x19ULL;
+    if (img_size <= rva + 7) return;
     uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
-    static const uint8_t k_orig[11] = {
-        0x48,0x8b,0xc1, 0x48,0x8b,0x49,0x18, 0x48,0xff,0x60,0x20
-    };
-    if (memcmp(p, k_orig, 11) != 0) {
-        fprintf(stderr, "[gfx-patch] skip LodWorld rva=0x%x (pattern mismatch)\n", rva);
+    static const uint8_t sig[7] = { 0xc7, 0x41, 0x3c, 0xff, 0xff, 0xff, 0xff };
+    if (memcmp(p, sig, sizeof(sig)) != 0) {
+        fprintf(stderr, "[gfx-patch] DRAW_DIST sig mismatch at 0x1150230+0x19\n");
         return;
     }
     long pgsz = sysconf(_SC_PAGESIZE);
     if (pgsz <= 0) pgsz = 4096;
-    uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
-    size_t len = (((uintptr_t)p + 16) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
-    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
-        fprintf(stderr, "[gfx-patch] mprotect rw failed for LodWorld\n");
+    uintptr_t pg = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+    size_t ln = (((uintptr_t)p + 7) - pg + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)pg, ln, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[gfx-patch] mprotect rw failed for DRAW_DIST\n");
         return;
     }
-    p[0] = 0xc3;
-    mprotect((void *)page, len, PROT_READ | PROT_EXEC);
-    fprintf(stderr, "[gfx-patch] LOD_WORLD FROZEN rva=0x%x\n", rva);
+    p[3] = (uint8_t)lvl;
+    p[4] = 0x00;
+    p[5] = 0x00;
+    p[6] = 0x00;
+    mprotect((void *)pg, ln, PROT_READ | PROT_EXEC);
+    fprintf(stderr, "[gfx-patch] DRAW_DIST level=%d rva=0x1150230+0x19\n", lvl);
 }
 
 static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
@@ -356,6 +344,25 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
     if (cv[9]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
     if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
     if (cv[11] == 0) sekiro_patch_cb_off(base, img_size, 0xf7da60, "Shaders");
+    if (cv[12] == 0 && img_size > 0xf7d9b0ULL + 17) {
+        uint8_t *fn = (uint8_t *)(uintptr_t)(base + 0xf7d9b0ULL);
+        static const uint8_t sig[16] = {
+            0x41,0x80,0x38,0x00,0x0f,0x95,0xc0,0x88,
+            0x02,0x41,0x80,0x78,0x01,0x00,0x0f,0x95
+        };
+        if (memcmp(fn, sig, sizeof(sig)) == 0) {
+            long pgsz = sysconf(_SC_PAGESIZE);
+            if (pgsz <= 0) pgsz = 4096;
+            uintptr_t pg = (uintptr_t)fn & ~((uintptr_t)pgsz - 1);
+            size_t ln = (((uintptr_t)fn + 17) - pg + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+            if (mprotect((void *)pg, ln, PROT_READ | PROT_WRITE) == 0) {
+                fn[4] = 0x31; fn[5] = 0xc0; fn[6] = 0x90;
+                fn[14] = 0x31; fn[15] = 0xc0; fn[16] = 0x90;
+                mprotect((void *)pg, ln, PROT_READ | PROT_EXEC);
+                fprintf(stderr, "[gfx-patch] TRUE OFF Volumetric rva=0xf7d9b0\n");
+            }
+        }
+    }
 }
 
 static int g_jit_ready;
@@ -372,7 +379,7 @@ int w64_jit_setup(const char *userdir)
     sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_cloth(g_mods[0].base, (size_t)g_mods[0].size);
-    sekiro_patch_lod_world(g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_draw_dist(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir, g_mods[0].entry) != 0) {
