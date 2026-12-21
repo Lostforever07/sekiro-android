@@ -965,7 +965,7 @@ pub(crate) fn mf_trusted() -> MachMemFlags {
 /// Unaligned non-trapping flags for 128-bit XMM loads/stores in `SeCpu.xmm` (offset 152 is 8-byte aligned).
 #[inline]
 pub(crate) fn mf_xmm() -> MachMemFlags {
-    MachMemFlags::new().with_notrap()
+    Machcranelift_codegen::ir::MemFlags::new().with_notrap()
 }
 
 /// Map an iced-x86 GPR to `(reg_index 0..16, width_bytes 1|2|4|8, is_high_byte)`.
