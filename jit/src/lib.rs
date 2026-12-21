@@ -293,14 +293,28 @@ impl JitEngine {
 }
 
 static ENGINE: OnceLock<JitEngine> = OnceLock::new();
+static ENGINE_PTR: std::sync::atomic::AtomicPtr<JitEngine> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 fn engine() -> &'static JitEngine {
-    ENGINE.get_or_init(JitEngine::new)
+    let eng = ENGINE.get_or_init(JitEngine::new);
+    if ENGINE_PTR.load(std::sync::atomic::Ordering::Relaxed).is_null() {
+        ENGINE_PTR.store(
+            eng as *const JitEngine as *mut JitEngine,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    eng
 }
 
 #[inline(always)]
 pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
-    engine().nt_fast_lookup(entry)
+    let p = ENGINE_PTR.load(std::sync::atomic::Ordering::Relaxed);
+    if !p.is_null() {
+        unsafe { (*p).nt_fast_lookup(entry) }
+    } else {
+        engine().nt_fast_lookup(entry)
+    }
 }
 
 // ============================================================================
