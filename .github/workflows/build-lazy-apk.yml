@@ -14,6 +14,9 @@
 name: Build AOT APK (Clean, on-device precompile)
 
 on:
+  push:
+    branches:
+      - sekiro-main
   workflow_dispatch:
     inputs:
       publish_release:
