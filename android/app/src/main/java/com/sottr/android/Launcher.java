@@ -2127,11 +2127,7 @@ public class Launcher extends Activity {
                             .apply();
                     updateSettingButtons();
                 });
-        addTwoColGrid(perfPage, SCREEN_PERFORMANCE, new RowButton[]{
-            hudBtn, perfAsyncBtn,
-            perfAffinityBtn, perfLatencyBtn,
-            perfCacheBtn
-        });
+        /* moved to advBody inside unified PERFORMANCE page */
         perfPage.addView(sectionLabel(R.string.sec_vulkan));
         registerRow(SCREEN_PERFORMANCE, drvBtn);
         LinearLayout.LayoutParams drvLp = new LinearLayout.LayoutParams(
