@@ -762,6 +762,8 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_GRASS_MODE", grassMode);
         String clothOff = prefs.getString(Launcher.PREF_CLOTH_OFF, "0");
         nativeSetenv("W64_CLOTH_OFF", "1".equals(clothOff) ? "1" : "0");
+        String lodFreeze = prefs.getString(Launcher.PREF_LOD_FREEZE, "0");
+        nativeSetenv("W64_LOD_FREEZE", "1".equals(lodFreeze) ? "1" : "0");
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
         String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "");

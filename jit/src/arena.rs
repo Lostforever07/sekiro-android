@@ -7,9 +7,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 19; // 524,288 slots (~8 MiB, holds full 314k-function SOTTR AOT bundle)
+const CACHE_SLOTS: usize = 1 << 20; // 1,048,576 slots (~16 MiB, 46% load for 486k Sekiro AOT functions)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
-const L1_SLOTS: usize = 8192; // 128 KiB per-thread direct-mapped cache (ROTTR CI30: 1024 evicted hot functions)
+const L1_SLOTS: usize = 32768; // 512 KiB per-thread direct-mapped cache (fits Cortex-X4 L2, cuts vtable misses)
 const L1_MASK: usize = L1_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 

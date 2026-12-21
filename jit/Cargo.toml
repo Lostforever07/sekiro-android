@@ -22,6 +22,6 @@ libc = "0.2"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "unwind" # aot-compile-v3: per-target catch_unwind in precompile; extern "C" panics still abort
