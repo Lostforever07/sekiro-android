@@ -958,8 +958,6 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.invariantPosition = False\n"
                 "d3d11.cachedDynamicBuffers = True\n"
                 "d3d11.relaxedBarriers = True\n"
-                "d3d11.relaxedGraphicsBarriers = True\n"
-                "dxvk.enableGraphicsPipelineLibrary = Auto\n"
                 "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n",
                 (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2,

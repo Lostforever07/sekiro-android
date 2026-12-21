@@ -757,6 +757,9 @@ public class SottrActivity extends SDLActivity {
         String cpuTso = prefs.getString(Launcher.PREF_CPU_TSO, "3");
         if (!"1".equals(cpuTso) && !"2".equals(cpuTso) && !"3".equals(cpuTso)) cpuTso = "3";
         nativeSetenv("SE64_JIT_TSO", cpuTso);
+        String grassMode = prefs.getString(Launcher.PREF_GRASS_MODE, "100");
+        if (!"off".equals(grassMode) && !"50".equals(grassMode) && !"100".equals(grassMode)) grassMode = "100";
+        nativeSetenv("W64_GRASS_MODE", grassMode);
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
         String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "");

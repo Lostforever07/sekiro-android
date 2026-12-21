@@ -69,6 +69,7 @@ public class Launcher extends Activity {
     static final String PREF_SHARPEN = "upscale_sharpen"; // low | default | high
     static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
+    static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
     static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
     static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
     private final java.util.List<Runnable> uiRowRefreshers = new java.util.ArrayList<>();
@@ -1880,6 +1881,23 @@ public class Launcher extends Activity {
                     refreshUiRows();
                 }));
 
+        addSettingRow(spdCard, "Grass density",
+            () -> {
+                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "100");
+                if ("off".equals(g)) return "Off (Fastest)";
+                if ("50".equals(g)) return "50% (Balanced)";
+                return "100% (Default)";
+            },
+            "Reduces or disables Sekiro grass clusters for higher FPS. Takes effect without recompiling cache.",
+            () -> showRadioDialog("Grass density",
+                new String[]{"Off (Fastest - no grass)", "50% (Balanced - half grass)", "100% (Default - full grass)"},
+                new String[]{"off", "50", "100"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "100"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GRASS_MODE, val).apply();
+                    refreshUiRows();
+                }));
+
         addSettingRow(spdCard, "GPU driver",
             () -> driverLabel(getSharedPreferences(PREFS, MODE_PRIVATE)),
             "Select System or Turnip Vulkan driver, or install a custom .zip.",
@@ -2680,7 +2698,7 @@ public class Launcher extends Activity {
                 if (i > 0) sbStr.append(',');
                 sbStr.append(vals[i]);
             }
-            p.edit().putString(PREF_CUSTOM_GFX, sbStr.toString()).apply();
+            p.edit().putString(PREF_CUSTOM_GFX, sbStr.toString()).putString(PREF_PRESET, "custom").apply();
             if (holder[0] != null) holder[0].dismiss();
             if (onSaved != null) onSaved.run();
         });

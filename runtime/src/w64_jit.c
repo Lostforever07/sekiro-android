@@ -213,7 +213,7 @@ static void sekiro_patch_cb_off(uint64_t base, size_t img_size, uint32_t rva, co
     static const uint8_t k_expect[9] = { 0x41, 0x80, 0x38, 0x00, 0x0f, 0x95, 0xc0, 0x88, 0x02 };
     uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
     if (memcmp(p, k_expect, 9) != 0) {
-        w64_log("[gfx-patch] skip %s rva=0x%x (pattern mismatch)", name, rva);
+        fprintf(stderr, "[gfx-patch] skip %s rva=0x%x (pattern mismatch)\n", name, rva);
         return;
     }
     long pgsz = sysconf(_SC_PAGESIZE);
@@ -221,12 +221,51 @@ static void sekiro_patch_cb_off(uint64_t base, size_t img_size, uint32_t rva, co
     uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
     size_t len = (((uintptr_t)p + 9) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
     if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
-        w64_log("[gfx-patch] mprotect rw failed for %s", name);
+        fprintf(stderr, "[gfx-patch] mprotect rw failed for %s\n", name);
         return;
     }
     p[4] = 0x31; p[5] = 0xc0; p[6] = 0x90;
     mprotect((void *)page, len, PROT_READ | PROT_EXEC);
-    w64_log("[gfx-patch] TRUE OFF %s rva=0x%x", name, rva);
+    fprintf(stderr, "[gfx-patch] TRUE OFF %s rva=0x%x\n", name, rva);
+}
+
+static void sekiro_patch_grass(uint64_t base, size_t img_size)
+{
+    const char *gm = getenv("W64_GRASS_MODE");
+    if (!gm || !*gm || strcmp(gm, "100") == 0) return;
+    int off = (strcmp(gm, "off") == 0);
+    int half = (strcmp(gm, "50") == 0);
+    if (!off && !half) return;
+    const uint32_t rva = 0xf8c5a0;
+    if ((size_t)rva + 16 > img_size) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
+    static const uint8_t k_orig[11] = {
+        0x48,0x8b,0xc1, 0x48,0x8b,0x49,0x20, 0x48,0xff,0x60,0x28
+    };
+    if (memcmp(p, k_orig, 11) != 0) {
+        fprintf(stderr, "[gfx-patch] skip Grass rva=0x%x (pattern mismatch)\n", rva);
+        return;
+    }
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+    size_t len = (((uintptr_t)p + 16) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[gfx-patch] mprotect rw failed for Grass\n");
+        return;
+    }
+    if (off) {
+        p[0] = 0xc3;
+        fprintf(stderr, "[gfx-patch] GRASS OFF rva=0x%x\n", rva);
+    } else {
+        static const uint8_t k_half[16] = {
+            0x48,0x8b,0xc1, 0xa8,0x80, 0x74,0x01, 0xc3,
+            0x48,0x8b,0x49,0x20, 0x48,0xff,0x60,0x28
+        };
+        memcpy(p, k_half, 16);
+        fprintf(stderr, "[gfx-patch] GRASS 50%% rva=0x%x\n", rva);
+    }
+    mprotect((void *)page, len, PROT_READ | PROT_EXEC);
 }
 
 static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
@@ -242,6 +281,7 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
     if (cv[3]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7dae0, "DOF");
     if (cv[4]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da00, "MotionBlur");
     if (cv[5]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da80, "Shadows");
+    if (cv[8]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d9f0, "Decals");
     if (cv[9]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
     if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
     if (cv[11] == 0) sekiro_patch_cb_off(base, img_size, 0xf7da60, "Shaders");
@@ -255,13 +295,15 @@ int w64_jit_setup(const char *userdir)
     char cdir[1200];
     snprintf(cdir, sizeof cdir, "%s/aot_cache", userdir && *userdir ? userdir : ".");
     mkdir(cdir, 0777);
-    sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir, g_mods[0].entry) != 0) {
         w64_log("[jit] w64_jit_init failed");
         return -1;
     }
+    /* Patch AFTER w64_jit_init so <pe_sha16> cache hash stays constant. */
+    sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
     for (int i = 1; i < g_nmods; i++) {
         if (w64_jit_add_image(g_mods[i].base, (const uint8_t *)(uintptr_t)g_mods[i].base,
                               (size_t)g_mods[i].size, g_mods[i].entry) != 0) {

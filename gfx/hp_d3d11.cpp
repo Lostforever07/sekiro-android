@@ -860,6 +860,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         static int dti = 0;
         static uint32_t bkt[6], w_gp_n, w_cp_n, w_sp_n;
         static uint64_t w_gp_us, w_cp_us, w_sp_us;
+        static double w_pr_ms = 0.0;
         uint32_t gp_n = g_st_gp_n.exchange(0, std::memory_order_relaxed);
         uint64_t gp_us = g_st_gp_us.exchange(0, std::memory_order_relaxed);
         uint32_t cp_n = g_st_cp_n.exchange(0, std::memory_order_relaxed);
@@ -878,13 +879,14 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms)",
                             n, dt, pr, sync, gp_n, gp_us / 1000.0, cp_n, cp_us / 1000.0, sp_n, sp_us / 1000.0);
             }
+            w_pr_ms += pr;
             dts[dti++] = dt;
             if (dti == 150) {
                 std::sort(dts, dts + 150);
-                w64_log("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
-                        sync, dts[75], dts[142], dts[148], dts[149], bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
+                w64_log_error("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f avg-pres=%.1fms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
+                        sync, dts[75], dts[142], dts[148], dts[149], w_pr_ms / 150.0, bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
                         w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
-                dti = 0; std::memset(bkt, 0, sizeof bkt);
+                dti = 0; w_pr_ms = 0.0; std::memset(bkt, 0, sizeof bkt);
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
             }
         }
