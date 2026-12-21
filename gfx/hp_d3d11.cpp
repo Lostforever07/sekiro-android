@@ -325,8 +325,42 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                               (a[2] && uint32_t(r) == 0) ? *reinterpret_cast<void**>(a[2]) : nullptr);
         return r;
     }
-    case NK_TEX2D: {            // (this, desc*, initial data*, out**): HP_TEXLOG / HP_RESLOG
+    case NK_TEX2D: {            // (this, desc*, initial data*, out**): HP_TEXLOG / HP_RESLOG / W64_LOW_TEX
         auto* d = reinterpret_cast<const D3D11_TEXTURE2D_DESC*>(a[1]);
+        uint64_t a1 = a[1], a2 = a[2];
+        static int low_tex_cap = -1;
+        static unsigned long low_tex_hits = 0;
+        if (low_tex_cap < 0) {
+            const char* e = getenv("W64_LOW_TEX");
+            low_tex_cap = (e && *e) ? atoi(e) : 0;
+        }
+        D3D11_TEXTURE2D_DESC low_desc;
+        if (low_tex_cap >= 16 && d && a2 &&
+            d->Usage == D3D11_USAGE_IMMUTABLE &&
+            d->BindFlags == D3D11_BIND_SHADER_RESOURCE &&
+            d->CPUAccessFlags == 0 && d->MiscFlags == 0 &&
+            d->ArraySize == 1 && d->SampleDesc.Count == 1 &&
+            d->MipLevels >= 3 &&
+            (d->Width > (UINT)low_tex_cap || d->Height > (UINT)low_tex_cap)) {
+            UINT skip = 0, w = d->Width, h = d->Height;
+            while (skip + 1 < d->MipLevels &&
+                   (w > (UINT)low_tex_cap || h > (UINT)low_tex_cap) &&
+                   w >= 8 && h >= 8 && ((w >> 1) % 4 == 0) && ((h >> 1) % 4 == 0)) {
+                w >>= 1; h >>= 1; skip++;
+            }
+            if (skip > 0) {
+                low_desc = *d;
+                low_desc.Width = w;
+                low_desc.Height = h;
+                low_desc.MipLevels = d->MipLevels - skip;
+                a1 = reinterpret_cast<uint64_t>(&low_desc);
+                a2 = reinterpret_cast<uint64_t>(reinterpret_cast<const D3D11_SUBRESOURCE_DATA*>(a2) + skip);
+                d = &low_desc;
+                if (++low_tex_hits == 1 || low_tex_hits % 500 == 0)
+                    w64_log("[tex] W64_LOW_TEX=%d capped #%lu -> %ux%u (mips %u, skipped %u)",
+                            low_tex_cap, low_tex_hits, w, h, low_desc.MipLevels, skip);
+            }
+        }
         static unsigned long n, bytes;
         if (d && d->Width * d->Height >= 512 * 512 && getenv("HP_TEXLOG")) {
             n++; bytes += (unsigned long)d->Width * d->Height * d->ArraySize / 1024;
@@ -334,7 +368,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 w64_log("[tex] #%lu %ux%u mips %u arr %u fmt %u bind %#x  (sum ~%lu MB of px)", n, d->Width, d->Height, d->MipLevels,
                         d->ArraySize, unsigned(d->Format), d->BindFlags, bytes / 1024);
         }
-        uint64_t r = call();
+        uint64_t r = reinterpret_cast<NFn>(fn)(a[0], a1, a2, a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
         if (uint32_t(r) == 0 && d) {
             int k = tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false);
             int64_t b = tex_bytes(d->Width, d->Height, 1, d->MipLevels, d->ArraySize, d->Format) * std::max(1u, d->SampleDesc.Count);
@@ -448,7 +482,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
-    if (getenv("HP_TEXLOG") || getenv("HP_RESLOG")) {
+    if (getenv("HP_TEXLOG") || getenv("HP_RESLOG") || (getenv("W64_LOW_TEX") && atoi(getenv("W64_LOW_TEX")) >= 16)) {
         static const Slot dev[] = {
             { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D }, { vidx(&ID3D11Device::CreateTexture1D), NK_TEX1D },
             { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },

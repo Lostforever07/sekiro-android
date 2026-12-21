@@ -462,7 +462,7 @@ pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, has_eh: boo
 /// Dispatch one NT target directly (without touching the caller's stack frame).
 /// Guest PE code (0x140000000..0x200000000) goes straight to JIT; HLE sentinels (0xE5E30000..)
 /// and native DXVK COM vtables go through `c->dispatch(c, target)`.
-#[inline]
+#[inline(always)]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_push: u64) -> i32 {
     if (0x14000_0000..0x20000_0000).contains(&target) {
         if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {

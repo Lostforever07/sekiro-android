@@ -795,6 +795,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("DXVK_LOG_PATH", w64_userdir, 0);
     setenv("DXVK_LOG_LEVEL", "none", 0); /* routine spam off, see above */
     setenv("SOTTR_DXVK_EXE_PATH", "Sekiro/sekiro.exe", 0);
+    setenv("HP_STUTTER", "1", 0);
     if (perf_on("W64_PERF_CACHE"))
         setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", 0);
     {   /* Mesa shader cache: existing v1.1.0 behaviour, one shared

@@ -246,7 +246,7 @@ fn load_cache_file(
                 }
                 let is_gfx_cb = matches!(
                     va,
-                    0x140f7d950 | 0x140f7d9b0 | 0x140f7d9f0 | 0x140f7da00 | 0x140f7da50
+                    0x140f7d920 | 0x140f7d950 | 0x140f7d9b0 | 0x140f7d9f0 | 0x140f7da00 | 0x140f7da50
                         | 0x140f7da60 | 0x140f7da80 | 0x140f7dac0 | 0x140f7dae0
                         | 0x140f8c5a0 | 0x141046d10 | 0x140fb1a80 | 0x140fa8160 | 0x140fabe00
                 );

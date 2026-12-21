@@ -56,12 +56,12 @@ impl CodeTable {
 
     #[inline(always)]
     fn hash(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 45) as usize & CACHE_MASK
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 44) as usize & CACHE_MASK
     }
 
     #[inline(always)]
     fn l1_idx(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & L1_MASK
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 49) as usize & L1_MASK
     }
 
     #[inline(always)]

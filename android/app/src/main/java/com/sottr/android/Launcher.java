@@ -71,6 +71,7 @@ public class Launcher extends Activity {
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
     static final String PREF_CLOTH_OFF = "cloth_physics_off"; // "0" on | "1" off
+    static final String PREF_LOW_TEX = "low_tex_cap"; // "0" native | "256" | "128" | "64"
     static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
     static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
     private final java.util.List<Runnable> uiRowRefreshers = new java.util.ArrayList<>();
@@ -1909,6 +1910,24 @@ public class Launcher extends Activity {
                 getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "0"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CLOTH_OFF, val).apply();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(spdCard, "Texture cap",
+            () -> {
+                String v = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "0");
+                if ("64".equals(v)) return "64px (Ultra-Low)";
+                if ("128".equals(v)) return "128px (Low-Spec)";
+                if ("256".equals(v)) return "256px (Performance)";
+                return "Native (Default)";
+            },
+            "Drops top mips on static world textures to cut VRAM bandwidth (built-in low-spec texture mod).",
+            () -> showRadioDialog("Texture cap",
+                new String[]{"Native (Default)", "256px (Performance)", "128px (Low-Spec)", "64px (Ultra-Low)"},
+                new String[]{"0", "256", "128", "64"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "0"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_LOW_TEX, val).apply();
                     refreshUiRows();
                 }));
 

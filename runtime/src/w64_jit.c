@@ -335,6 +335,26 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
     if (cv[3]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7dae0, "DOF");
     if (cv[4]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da00, "MotionBlur");
     if (cv[5]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da80, "Shadows");
+    if (cv[6]  == 0 && img_size > 0xf7d920ULL + 24) {
+        uint8_t *fn = (uint8_t *)(uintptr_t)(base + 0xf7d920ULL);
+        static const uint8_t sig[24] = {
+            0x41,0x8b,0x00,0x89,0x02,0x41,0x80,0x78,
+            0x04,0x00,0x0f,0x95,0xc0,0x88,0x42,0x04,
+            0x41,0x80,0x78,0x05,0x00,0x0f,0x95,0xc0
+        };
+        if (memcmp(fn, sig, sizeof(sig)) == 0) {
+            long pgsz = sysconf(_SC_PAGESIZE);
+            if (pgsz <= 0) pgsz = 4096;
+            uintptr_t pg = (uintptr_t)fn & ~((uintptr_t)pgsz - 1);
+            size_t ln = (((uintptr_t)fn + 24) - pg + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+            if (mprotect((void *)pg, ln, PROT_READ | PROT_WRITE) == 0) {
+                fn[10] = 0x31; fn[11] = 0xc0; fn[12] = 0x90;
+                fn[21] = 0x31; fn[22] = 0xc0; fn[23] = 0x90;
+                mprotect((void *)pg, ln, PROT_READ | PROT_EXEC);
+                fprintf(stderr, "[gfx-patch] TRUE OFF Lighting rva=0xf7d920\n");
+            }
+        }
+    }
     if (cv[8]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d9f0, "Decals");
     if (cv[9]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
     if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
