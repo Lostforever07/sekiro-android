@@ -474,6 +474,7 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
         (*c).error = SE_TARGET;
         return SE_TARGET;
     };
+    prof_bump_dispatch();
     disp(c, target)
 }
 
@@ -496,8 +497,65 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
 }
 
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
+
+static PROF_DIRECT_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROF_INDIRECT_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PROF_HOST_DISPATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static TLS_PROF: core::cell::Cell<(u32, u32, u32)> = const { core::cell::Cell::new((0, 0, 0)) };
+}
+
+#[inline(always)]
+fn prof_bump_direct() {
+    TLS_PROF.with(|c| {
+        let (mut d, i, h) = c.get();
+        d = d.wrapping_add(1);
+        if (d & 4095) == 0 {
+            PROF_DIRECT_CALLS.fetch_add(4096, core::sync::atomic::Ordering::Relaxed);
+        }
+        c.set((d, i, h));
+    });
+}
+
+#[inline(always)]
+fn prof_bump_indirect() {
+    TLS_PROF.with(|c| {
+        let (d, mut i, h) = c.get();
+        i = i.wrapping_add(1);
+        if (i & 4095) == 0 {
+            PROF_INDIRECT_CALLS.fetch_add(4096, core::sync::atomic::Ordering::Relaxed);
+        }
+        c.set((d, i, h));
+    });
+}
+
+#[inline(always)]
+fn prof_bump_dispatch() {
+    TLS_PROF.with(|c| {
+        let (d, i, mut h) = c.get();
+        h = h.wrapping_add(1);
+        if (h & 255) == 0 {
+            PROF_HOST_DISPATCH.fetch_add(256, core::sync::atomic::Ordering::Relaxed);
+        }
+        c.set((d, i, h));
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_prof_snapshot(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    *out.add(0) = PROF_DIRECT_CALLS.swap(0, core::sync::atomic::Ordering::Relaxed);
+    *out.add(1) = PROF_INDIRECT_CALLS.swap(0, core::sync::atomic::Ordering::Relaxed);
+    *out.add(2) = PROF_HOST_DISPATCH.swap(0, core::sync::atomic::Ordering::Relaxed);
+    *out.add(3) = crate::arena::PROF_L1_MISSES.swap(0, core::sync::atomic::Ordering::Relaxed);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
+    prof_bump_direct();
     let cpu = &mut *c;
     if cpu.error != SE_OK {
         return cpu.error;
@@ -525,6 +583,7 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
 /// Fast parallel NT CALL helper (`identity_mem == true`) for indirect / HLE / COM calls.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
+    prof_bump_indirect();
     let cpu = &mut *c;
     if cpu.error != SE_OK {
         return cpu.error;

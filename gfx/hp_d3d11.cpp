@@ -761,6 +761,7 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
 extern "C" void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
+extern "C" void w64_jit_prof_snapshot(uint64_t out[4]) __attribute__((weak));
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
 static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
@@ -920,6 +921,25 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 w64_log_error("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f avg-pres=%.1fms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
                         sync, dts[75], dts[142], dts[148], dts[149], w_pr_ms / 150.0, bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
                         w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
+                {
+                    static uint64_t p_wall0 = 0, p_thr0 = 0, p_proc0 = 0;
+                    struct timespec ts_t, ts_p;
+                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts_t);
+                    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts_p);
+                    uint64_t t_now = (uint64_t)ts_t.tv_sec * 1000000ull + (uint64_t)ts_t.tv_nsec / 1000ull;
+                    uint64_t p_now = (uint64_t)ts_p.tv_sec * 1000000ull + (uint64_t)ts_p.tv_nsec / 1000ull;
+                    uint64_t prof[4] = {0, 0, 0, 0};
+                    if (w64_jit_prof_snapshot) w64_jit_prof_snapshot(prof);
+                    if (p_wall0 && pt1 > p_wall0) {
+                        double wall_ms = (pt1 - p_wall0) / 150000.0;
+                        double thr_ms = (t_now - p_thr0) / 150000.0;
+                        double proc_ms = (p_now - p_proc0) / 150000.0;
+                        w64_log_error("[prof] 150f wall=%.1fms thr-cpu=%.1fms proc-cpu=%.1fms (%.2fx cores) | dir=%.1fk/f ind=%.1fk/f disp=%.1fk/f l1miss=%.1fk/f",
+                                wall_ms, thr_ms, proc_ms, wall_ms > 0.1 ? proc_ms / wall_ms : 0.0,
+                                prof[0] / 150000.0, prof[1] / 150000.0, prof[2] / 150000.0, prof[3] / 150000.0);
+                    }
+                    p_wall0 = pt1; p_thr0 = t_now; p_proc0 = p_now;
+                }
                 dti = 0; w_pr_ms = 0.0; std::memset(bkt, 0, sizeof bkt);
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
             }

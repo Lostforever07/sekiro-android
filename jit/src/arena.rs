@@ -7,6 +7,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+pub(crate) static PROF_L1_MISSES: AtomicU64 = AtomicU64::new(0);
+
 const CACHE_SLOTS: usize = 1 << 20; // 1,048,576 slots (~16 MiB, 46% load for 486k Sekiro AOT functions)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const L1_SLOTS: usize = 32768; // 512 KiB per-thread direct-mapped cache (fits Cortex-X4 L2, cuts vtable misses)
@@ -91,6 +93,7 @@ impl CodeTable {
             return Some(hit);
         }
 
+        PROF_L1_MISSES.fetch_add(1, Ordering::Relaxed);
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
         let k0 = slot0.target.load(Ordering::Relaxed);
