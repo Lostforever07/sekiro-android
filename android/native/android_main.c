@@ -961,7 +961,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n",
                 (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2,
-                perf_on("W64_PERF_ASYNC") ? (sysconf(_SC_NPROCESSORS_ONLN) >= 6 ? 4 : 2) : 1);
+                perf_on("W64_PERF_ASYNC") ? 2 : 1);
             if (!fg_on)
                 fprintf(cf, "dxgi.syncInterval = 0\n");
             {

@@ -230,6 +230,25 @@ static void sekiro_patch_cb_off(uint64_t base, size_t img_size, uint32_t rva, co
     fprintf(stderr, "[gfx-patch] TRUE OFF %s rva=0x%x\n", name, rva);
 }
 
+static void sekiro_patch_ret_fn(uint64_t base, size_t img_size, uint32_t rva, const uint8_t *sig, size_t sig_len, const char *label)
+{
+    if ((size_t)rva + sig_len > img_size) return;
+    uint8_t *fn = (uint8_t *)(uintptr_t)(base + rva);
+    if (memcmp(fn, sig, sig_len) != 0) {
+        fprintf(stderr, "[gfx-patch] skip %s rva=0x%x (sig mismatch)\n", label, rva);
+        return;
+    }
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t pg = (uintptr_t)fn & ~((uintptr_t)pgsz - 1);
+    size_t ln = (((uintptr_t)fn + 1) - pg + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)pg, ln, PROT_READ | PROT_WRITE) == 0) {
+        fn[0] = 0xc3;
+        mprotect((void *)pg, ln, PROT_READ | PROT_EXEC);
+        fprintf(stderr, "[gfx-patch] RET %s rva=0x%x\n", label, rva);
+    }
+}
+
 static void sekiro_patch_grass(uint64_t base, size_t img_size)
 {
     const char *gm = getenv("W64_GRASS_MODE");
@@ -258,6 +277,8 @@ static void sekiro_patch_grass(uint64_t base, size_t img_size)
     if (off) {
         p[0] = 0xc3;
         fprintf(stderr, "[gfx-patch] GRASS OFF rva=0x%x\n", rva);
+        static const uint8_t k_disp[11] = { 0x48,0x89,0x5c,0x24,0x18,0x48,0x89,0x6c,0x24,0x20,0x56 };
+        sekiro_patch_ret_fn(base, img_size, 0xfb1a80, k_disp, sizeof(k_disp), "GRASS_DISP_DRAW");
     } else {
         static const uint8_t k_half[16] = {
             0x48,0x8b,0xc1, 0xa8,0x80, 0x74,0x01, 0xc3,
@@ -265,6 +286,10 @@ static void sekiro_patch_grass(uint64_t base, size_t img_size)
         };
         memcpy(p, k_half, 16);
         fprintf(stderr, "[gfx-patch] GRASS 50%% rva=0x%x\n", rva);
+        static const uint8_t k_bb[10] = { 0x40,0x55,0x57,0x41,0x56,0x48,0x8d,0x6c,0x24,0xb9 };
+        static const uint8_t k_ft[10] = { 0x40,0x55,0x53,0x56,0x48,0x8d,0x6c,0x24,0xb9,0x48 };
+        sekiro_patch_ret_fn(base, img_size, 0xfa8160, k_bb, sizeof(k_bb), "GRASS_BILLBOARD_DRAW");
+        sekiro_patch_ret_fn(base, img_size, 0xfabe00, k_ft, sizeof(k_ft), "GRASS_FLATTUFT_DRAW");
     }
     mprotect((void *)page, len, PROT_READ | PROT_EXEC);
 }
@@ -296,36 +321,6 @@ static void sekiro_patch_cloth(uint64_t base, size_t img_size)
     fprintf(stderr, "[gfx-patch] CLOTH OFF rva=0x%x\n", rva);
 }
 
-static void sekiro_patch_draw_dist(uint64_t base, size_t img_size)
-{
-    const char *e = getenv("W64_DRAW_DIST");
-    if (!e || !*e) return;
-    int lvl = atoi(e);
-    if (lvl <= 0) return;
-    if (lvl > 20) lvl = 20;
-    const uint64_t rva = 0x1150230ULL + 0x19ULL;
-    if (img_size <= rva + 7) return;
-    uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
-    static const uint8_t sig[7] = { 0xc7, 0x41, 0x3c, 0xff, 0xff, 0xff, 0xff };
-    if (memcmp(p, sig, sizeof(sig)) != 0) {
-        fprintf(stderr, "[gfx-patch] DRAW_DIST sig mismatch at 0x1150230+0x19\n");
-        return;
-    }
-    long pgsz = sysconf(_SC_PAGESIZE);
-    if (pgsz <= 0) pgsz = 4096;
-    uintptr_t pg = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
-    size_t ln = (((uintptr_t)p + 7) - pg + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
-    if (mprotect((void *)pg, ln, PROT_READ | PROT_WRITE) != 0) {
-        fprintf(stderr, "[gfx-patch] mprotect rw failed for DRAW_DIST\n");
-        return;
-    }
-    p[3] = (uint8_t)lvl;
-    p[4] = 0x00;
-    p[5] = 0x00;
-    p[6] = 0x00;
-    mprotect((void *)pg, ln, PROT_READ | PROT_EXEC);
-    fprintf(stderr, "[gfx-patch] DRAW_DIST level=%d rva=0x1150230+0x19\n", lvl);
-}
 
 static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
 {
@@ -379,7 +374,6 @@ int w64_jit_setup(const char *userdir)
     sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_cloth(g_mods[0].base, (size_t)g_mods[0].size);
-    sekiro_patch_draw_dist(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);
     if (w64_jit_init(g_mods[0].base, (const uint8_t *)(uintptr_t)g_mods[0].base,
                      (size_t)g_mods[0].size, cdir, g_mods[0].entry) != 0) {
