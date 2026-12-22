@@ -1344,8 +1344,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => types::I64,
                     _ => unreachable!(),
                 };
-                let is_guest_dll = self.blocks.keys().next().copied().unwrap_or(0) >= 0x180000000;
-                if size == 1 || _known_aligned || !is_guest_dll {
+                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
+                let need_align_check = fn_va >= 0x180000000
+                    || matches!(
+                        fn_va,
+                        0x14018cbf0
+                            | 0x1402f6750
+                            | 0x1402f7e70
+                            | 0x14026c880
+                            | 0x1403cd070
+                            | 0x1420d81a0
+                            | 0x1402f85e0
+                            | 0x140e300a0
+                            | 0x142607430
+                            | 0x1402f7b70
+                            | 0x1401bb500
+                            | 0x142387f70
+                    );
+                if size == 1 || _known_aligned || !need_align_check {
                     // Bare LDAR/LDAPR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
                     // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
                     let v = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
@@ -1420,8 +1436,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => val,
                     _ => unreachable!(),
                 };
-                let is_guest_dll = self.blocks.keys().next().copied().unwrap_or(0) >= 0x180000000;
-                if size == 1 || _known_aligned || !is_guest_dll {
+                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
+                let need_align_check = fn_va >= 0x180000000
+                    || matches!(
+                        fn_va,
+                        0x14018cbf0
+                            | 0x1402f6750
+                            | 0x1402f7e70
+                            | 0x14026c880
+                            | 0x1403cd070
+                            | 0x1420d81a0
+                            | 0x1402f85e0
+                            | 0x140e300a0
+                            | 0x142607430
+                            | 0x1402f7b70
+                            | 0x1401bb500
+                            | 0x142387f70
+                    );
+                if size == 1 || _known_aligned || !need_align_check {
                     // Bare STLR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
                     // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
                     self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);

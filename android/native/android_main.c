@@ -70,7 +70,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
             if (op == 0x089FFC00u || op == 0x08DFFC00u || op == 0x38BFC000u) {
                 static unsigned long long g_sigbus_emul = 0;
                 unsigned long long hits = __atomic_add_fetch(&g_sigbus_emul, 1ull, __ATOMIC_RELAXED);
-                if (hits == 1 || hits == 100 || hits == 1000 || (hits % 10000) == 0) {
+                if (hits == 1 || hits == 100 || hits == 10000 || hits == 100000 || (hits % 1000000) == 0) {
                     uint64_t gva = 0;
                     size_t goff = 0;
 #ifdef W64_LAZY_JIT
