@@ -755,7 +755,7 @@ public class SottrActivity extends SDLActivity {
         String customGfx = prefs.getString(Launcher.PREF_CUSTOM_GFX, "");
         nativeSetenv("W64_CUSTOM_GFX", customGfx != null ? customGfx : "");
         String cpuTso = prefs.getString(Launcher.PREF_CPU_TSO, "3");
-        if (!"1".equals(cpuTso) && !"2".equals(cpuTso) && !"3".equals(cpuTso)) cpuTso = "3";
+        if (!"0".equals(cpuTso) && !"1".equals(cpuTso) && !"2".equals(cpuTso) && !"3".equals(cpuTso)) cpuTso = "3";
         nativeSetenv("SE64_JIT_TSO", cpuTso);
         String grassMode = prefs.getString(Launcher.PREF_GRASS_MODE, "100");
         if (!"off".equals(grassMode) && !"50".equals(grassMode) && !"100".equals(grassMode)) grassMode = "100";
