@@ -17,6 +17,7 @@
 #include <sched.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #endif
 
 #include <d3d11_4.h>
@@ -968,7 +969,8 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     adpf_report = (fn_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
                     if (gm && cs && adpf_report) {
                         void* mgr = gm();
-                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 16666667LL);
+                        prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 28000000LL);
                     }
                 }
                 unsigned long big_mask = 0;
