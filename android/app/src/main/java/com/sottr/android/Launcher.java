@@ -67,6 +67,8 @@ public class Launcher extends Activity {
     static final String PREF_FG_MULT = "zerofg_mult"; // "0", "2", "3", "4"
     static final String PREF_UPSCALE = "upscale_mode"; // off | sgsr1 | fsr1, default off
     static final String PREF_SHARPEN = "upscale_sharpen"; // low | default | high
+    static final String PREF_UPSCALE_OUT = "upscale_out"; // 720 | 900 | 1080 | native
+    static final String PREF_OPT_GFX = "opt_gfx"; // DXVK CPU+shader fast-path
     static final String PREF_MIP_LOD_BIAS = "mip_lod_bias"; // 0.0 .. 3.0
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
@@ -101,6 +103,26 @@ public class Launcher extends Activity {
     static String upscaleMode(SharedPreferences p) {
         String m = p.getString(PREF_UPSCALE, "sgsr1");
         return "off".equals(m) || "fsr1".equals(m) ? m : "sgsr1";
+    }
+    static String upscaleOutMode(SharedPreferences p) {
+        String m = p.getString(PREF_UPSCALE_OUT, "900");
+        if ("720".equals(m) || "900".equals(m) || "1080".equals(m) || "native".equals(m)) return m;
+        return "900";
+    }
+    static int[] upscaleOutSize(String mode, int panelW, int panelH, int minW, int minH) {
+        int targetH = panelH;
+        if ("720".equals(mode)) targetH = 720;
+        else if ("900".equals(mode)) targetH = 900;
+        else if ("1080".equals(mode)) targetH = 1080;
+        if (targetH >= panelH) return new int[]{panelW, panelH};
+        int outH = Math.max(minH, targetH) & ~1;
+        int outW = Math.max(minW, (int) Math.round((double) outH * panelW / panelH)) & ~1;
+        if (outW > panelW) outW = panelW;
+        if (outH > panelH) outH = panelH;
+        return new int[]{outW, outH};
+    }
+    static boolean optGfxEnabled(SharedPreferences p) {
+        return p.getBoolean(PREF_OPT_GFX, true);
     }
     static String sharpenMode(SharedPreferences p) {
         String m = p.getString(PREF_SHARPEN, "default");
@@ -1805,6 +1827,36 @@ public class Launcher extends Activity {
                     refreshUiRows();
                 }));
 
+        addSettingRow(picCard, "Upscale output",
+            () -> {
+                String m = upscaleOutMode(getSharedPreferences(PREFS, MODE_PRIVATE));
+                int[] pn = panelSize(this);
+                int[] sz = upscaleOutSize(m, pn[0], pn[1], 640, 360);
+                if ("native".equals(m)) return "Native (" + sz[0] + " x " + sz[1] + ")";
+                return m + "p (" + sz[0] + " x " + sz[1] + ")";
+            },
+            "SGSR / FSR output surface resolution (stays fullscreen, lower cuts GPU heat).",
+            () -> {
+                int[] pn = panelSize(this);
+                int[] s720 = upscaleOutSize("720", pn[0], pn[1], 640, 360);
+                int[] s900 = upscaleOutSize("900", pn[0], pn[1], 640, 360);
+                int[] s1080 = upscaleOutSize("1080", pn[0], pn[1], 640, 360);
+                showRadioDialog("Upscale output",
+                    new String[]{
+                        "720p (" + s720[0] + " x " + s720[1] + ", coolest)",
+                        "900p (" + s900[0] + " x " + s900[1] + ", recommended)",
+                        "1080p (" + s1080[0] + " x " + s1080[1] + ", sharp)",
+                        "Native (" + pn[0] + " x " + pn[1] + ", full panel)"
+                    },
+                    new String[]{"720", "900", "1080", "native"},
+                    upscaleOutMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
+                    val -> {
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_UPSCALE_OUT, val).apply();
+                        updateSettingButtons();
+                        refreshUiRows();
+                    });
+            });
+
         addSettingRow(picCard, "Sharpening",
             () -> {
                 String sh = sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE));
@@ -1819,6 +1871,19 @@ public class Launcher extends Activity {
                 sharpenMode(getSharedPreferences(PREFS, MODE_PRIVATE)),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_SHARPEN, val).apply();
+                    updateSettingButtons();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(picCard, "Optimise graphics",
+            () -> optGfxEnabled(getSharedPreferences(PREFS, MODE_PRIVATE)) ? "On (Faster CPU + GPU)" : "Off (Strict DXVK)",
+            "DXVK cached dynamic resources, relaxed barriers, and shader fast-path.",
+            () -> showRadioDialog("Optimise graphics",
+                new String[]{"On (Faster CPU + GPU)", "Off (Strict DXVK)"},
+                new String[]{"on", "off"},
+                optGfxEnabled(getSharedPreferences(PREFS, MODE_PRIVATE)) ? "on" : "off",
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_OPT_GFX, "on".equals(val)).apply();
                     updateSettingButtons();
                     refreshUiRows();
                 }));
@@ -2987,6 +3052,8 @@ public class Launcher extends Activity {
         i.putExtra("winfg_x2", p.getBoolean(PREF_WINFG, false));
         i.putExtra("upscale_mode", upscaleMode(p));
         i.putExtra("upscale_sharpen", sharpenMode(p));
+        i.putExtra("upscale_out", upscaleOutMode(p));
+        i.putExtra("opt_gfx", optGfxEnabled(p));
         i.putExtra("game_lang", gameLang(p));
         i.putExtra(PREF_TOUCH_LAYOUT, touchLayout(p));
         i.putExtra("pad_popup", p.getBoolean(PREF_PAD_POPUP, true));

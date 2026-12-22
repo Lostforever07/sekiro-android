@@ -869,6 +869,25 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         }
         if (freopen(errp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
+    {
+        /* Android 12+ ADPF CPU performance hint: boost main thread on big/prime core */
+        void *h_and = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (h_and) {
+            typedef void *(*fn_get_mgr)(void);
+            typedef void *(*fn_create)(void *, const int32_t *, size_t, int64_t);
+            typedef int (*fn_report)(void *, int64_t);
+            fn_get_mgr p_mgr = (fn_get_mgr)dlsym(h_and, "APerformanceHint_getManager");
+            fn_create p_create = (fn_create)dlsym(h_and, "APerformanceHint_createSession");
+            fn_report p_report = (fn_report)dlsym(h_and, "APerformanceHint_reportActualWorkDuration");
+            if (p_mgr && p_create) {
+                void *mgr = p_mgr();
+                int32_t tid = (int32_t)gettid();
+                void *sess = mgr ? p_create(mgr, &tid, 1, 16666667LL) : NULL;
+                if (sess && p_report) p_report(sess, 25000000LL);
+                fprintf(stderr, "[adpf] session=%s tid=%d target=16666667ns\n", sess ? "ok" : "null", tid);
+            }
+        }
+    }
     fprintf(stderr, "===== launch =====\n[WinFG] SDL_main start SOTTR_WINFG=%s SOTTR_UPSCALE=%s SOTTR_SURFACE_SIZE=%s\n"
                     "[input] hw-pad-xinput-only-v2 keyboard-mirror=0 gamepad-back-esc=0 trigger-fallback=android-key+axis sdl-axis=kept touch-nav=kept sparse-proof-v1=present+device+input\n",
             getenv("SOTTR_WINFG") ? getenv("SOTTR_WINFG") : "<unset>",
@@ -997,16 +1016,22 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * cache is Mesa size only, in the env above. */
             const char *fg_env = getenv("SOTTR_WINFG");
             int fg_on = (fg_env && atoi(fg_env) > 0);
+            const char *og_env = getenv("W64_OPT_GFX");
+            int opt_gfx = (!og_env || atoi(og_env) != 0);
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
-                "d3d11.cachedDynamicBuffers = True\n"
-                "d3d11.relaxedBarriers = True\n"
                 "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n",
                 (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2,
                 perf_on("W64_PERF_ASYNC") ? 2 : 1);
+            if (opt_gfx) {
+                fprintf(cf,
+                    "d3d11.cachedDynamicResources = a\n"
+                    "d3d11.relaxedBarriers = True\n"
+                    "dxvk.enableMemoryDefrag = False\n");
+            }
             if (!fg_on)
                 fprintf(cf, "dxgi.syncInterval = 0\n");
             {

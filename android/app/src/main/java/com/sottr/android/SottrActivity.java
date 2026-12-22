@@ -784,6 +784,9 @@ public class SottrActivity extends SDLActivity {
         String upscale = (in != null && in.hasExtra("upscale_mode")) ? in.getStringExtra("upscale_mode") : Launcher.upscaleMode(prefs);
         if (!"sgsr1".equals(upscale) && !"fsr1".equals(upscale)) upscale = "off";
         String sharpen = (in != null && in.hasExtra("upscale_sharpen")) ? in.getStringExtra("upscale_sharpen") : Launcher.sharpenMode(prefs);
+        String upscaleOut = (in != null && in.hasExtra("upscale_out")) ? in.getStringExtra("upscale_out") : Launcher.upscaleOutMode(prefs);
+        boolean optGfx = (in != null && in.hasExtra("opt_gfx")) ? in.getBooleanExtra("opt_gfx", true) : Launcher.optGfxEnabled(prefs);
+        nativeSetenv("W64_OPT_GFX", optGfx ? "1" : "0");
         if (!"low".equals(sharpen) && !"high".equals(sharpen)) sharpen = "default";
         nativeSetenv("W64_AA_MODE", aa);
         nativeSetenv("W64_MOTION_BLUR", motionBlur ? "1" : "0");
@@ -896,10 +899,11 @@ public class SottrActivity extends SDLActivity {
         int[] panel = Launcher.panelSize(this);
         int[] rs = RenderRes.renderSize(resMode, panel[0], panel[1]);
         boolean smaller = rs[0] < panel[0] || rs[1] < panel[1];
+        int[] surf = Launcher.upscaleOutSize(upscaleOut, panel[0], panel[1], rs[0], rs[1]);
         if (!"off".equals(upscale) && smaller) {
             mSurface.setLayoutParams(new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            mSurface.getHolder().setFixedSize(panel[0], panel[1]);
-            nativeSetenv("SOTTR_SURFACE_SIZE", panel[0] + "x" + panel[1]);
+            mSurface.getHolder().setFixedSize(surf[0], surf[1]);
+            nativeSetenv("SOTTR_SURFACE_SIZE", surf[0] + "x" + surf[1]);
             nativeSetenv("W64_RENDER_SIZE", rs[0] + "x" + rs[1]);
         } else {
             nativeSetenv("SOTTR_SURFACE_SIZE", "");
@@ -916,7 +920,7 @@ public class SottrActivity extends SDLActivity {
                 + " dof=" + (dof ? 1 : 0) + " fps=" + fpsCap
                 + " winfg-v1=" + (winfg ? "x2" : "off") + " upscale-v1=" + upscale
                 + " sharpen=" + sharpen + " surface="
-                + (!"off".equals(upscale) && smaller ? panel[0] + "x" + panel[1] : "render")
+                + (!"off".equals(upscale) && smaller ? surf[0] + "x" + surf[1] : "render") + " opt-gfx=" + (optGfx ? 1 : 0)
                 + " lang=" + gameLang + " hud-honest-v1=measured-presents");
     }
 
