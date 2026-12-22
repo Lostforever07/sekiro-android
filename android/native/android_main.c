@@ -56,6 +56,38 @@ int w64_user32_mode(int i, int *w, int *h);
 
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
+#if defined(__aarch64__)
+    if (sig == SIGBUS && si && si->si_code == BUS_ADRALN && uc) {
+        mcontext_t *mc = &((ucontext_t *)uc)->uc_mcontext;
+        uint32_t insn = *(const uint32_t *)(uintptr_t)mc->pc;
+        uint32_t sz_bits = insn >> 30;
+        if (sz_bits >= 1u) {
+            uint32_t op = insn & 0x3FFFFC00u;
+            unsigned rn = (insn >> 5) & 31u;
+            unsigned rt = insn & 31u;
+            size_t nbytes = (size_t)1u << sz_bits;
+            uintptr_t addr = (rn == 31u) ? (uintptr_t)mc->sp : (uintptr_t)mc->regs[rn];
+            if (op == 0x089FFC00u) {
+                /* STLR / STLRH */
+                uint64_t val = (rt == 31u) ? 0ull : (uint64_t)mc->regs[rt];
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                memcpy((void *)addr, &val, nbytes);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                mc->pc += 4;
+                return;
+            } else if (op == 0x08DFFC00u || op == 0x38BFC000u) {
+                /* LDAR / LDARH / LDAPR / LDAPRH */
+                uint64_t val = 0;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                memcpy(&val, (const void *)addr, nbytes);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (rt != 31u) mc->regs[rt] = val;
+                mc->pc += 4;
+                return;
+            }
+        }
+    }
+#endif
     void *hpc = NULL;
     unsigned long long lr = 0, sp = 0;
 #if defined(__aarch64__)

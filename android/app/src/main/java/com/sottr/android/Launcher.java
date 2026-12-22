@@ -1868,17 +1868,16 @@ public class Launcher extends Activity {
 
         addSettingRow(spdCard, "CPU speed (TSO)",
             () -> {
-                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3");
+                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "2");
                 if ("3".equals(t)) return "Strict (Safest, slowest)";
-                if ("2".equals(t)) return "Balanced";
-                if ("1".equals(t)) return "Smart (Fast)";
-                return "No TSO (Max FPS - experimental)";
+                if ("1".equals(t)) return "Smart (Experimental)";
+                return "Balanced (Recommended)";
             },
-            "Lower TSO removes ARM64 memory barriers for higher base FPS. Each mode keeps its own AOT cache.",
+            "Lower TSO removes ARM64 memory barriers for higher base FPS. Balanced is fast and stable.",
             () -> showRadioDialog("CPU speed (TSO)",
-                new String[]{"No TSO (Max FPS - experimental)", "Smart (Fast - experimental)", "Balanced (Smart + store barriers)", "Strict (Safest - recommended)"},
-                new String[]{"0", "1", "2", "3"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3"),
+                new String[]{"Smart (Experimental)", "Balanced (Recommended)", "Strict (Safest)"},
+                new String[]{"1", "2", "3"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "2"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CPU_TSO, val).apply();
                     refreshUiRows();
