@@ -377,6 +377,40 @@ pub unsafe extern "C" fn w64_jit_prepare_hash(image_bytes: *const u8, image_size
     }
 }
 
+extern "C" fn se_hle_memcpy(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let dst = cpu.r[1]; // RCX
+        let src = cpu.r[2]; // RDX
+        let len = cpu.r[8] as usize; // R8
+        if len != 0 && dst != src {
+            core::ptr::copy(src as *const u8, dst as *mut u8, len);
+        }
+        cpu.r[0] = dst; // RAX = dst
+        let rsp = cpu.r[4];
+        cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+        cpu.r[4] = rsp.wrapping_add(8);
+        crate::cpu::SE_OK
+    }
+}
+
+extern "C" fn se_hle_memset(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let dst = cpu.r[1]; // RCX
+        let val = (cpu.r[2] & 0xFF) as u8; // DL
+        let len = cpu.r[8] as usize; // R8
+        if len != 0 {
+            core::ptr::write_bytes(dst as *mut u8, val, len);
+        }
+        cpu.r[0] = dst; // RAX = dst
+        let rsp = cpu.r[4];
+        cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+        cpu.r[4] = rsp.wrapping_add(8);
+        crate::cpu::SE_OK
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_init(
     image_base: u64,
@@ -416,6 +450,22 @@ pub unsafe extern "C" fn w64_jit_init(
     );
     eng.cache_loaded_count.store(loaded as u64, Ordering::Relaxed);
     *eng.cache.write().unwrap() = dc;
+    if image_base == 0x140000000 {
+        let off_memcpy = 0x237a230usize;
+        if off_memcpy + 8 <= image_size
+            && &pe_slice[off_memcpy..off_memcpy + 8] == &[0x4c, 0x8b, 0xd9, 0x4c, 0x8b, 0xd2, 0x49, 0x83]
+        {
+            eng.nt_table.insert_tagged(image_base + off_memcpy as u64, se_hle_memcpy, false);
+            eprintln!("[jit] HLE native ARM64 memcpy/memmove installed at 0x{:x}", image_base + off_memcpy as u64);
+        }
+        let off_memset = 0x237a000usize;
+        if off_memset + 8 <= image_size
+            && &pe_slice[off_memset..off_memset + 8] == &[0x4c, 0x8b, 0xd9, 0x0f, 0xb6, 0xd2, 0x49, 0xb9]
+        {
+            eng.nt_table.insert_tagged(image_base + off_memset as u64, se_hle_memset, false);
+            eprintln!("[jit] HLE native ARM64 memset installed at 0x{:x}", image_base + off_memset as u64);
+        }
+    }
     {
         let mut imgs = eng.images.write().unwrap();
         imgs.clear();

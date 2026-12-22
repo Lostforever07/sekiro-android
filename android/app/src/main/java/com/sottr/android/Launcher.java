@@ -1871,12 +1871,13 @@ public class Launcher extends Activity {
                 String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3");
                 if ("3".equals(t)) return "Strict (Safest, slowest)";
                 if ("2".equals(t)) return "Balanced";
-                return "Smart (Fastest)";
+                if ("1".equals(t)) return "Smart (Fast)";
+                return "No TSO (Max FPS - experimental)";
             },
-            "Smart removes extra ARM64 memory barriers for higher base FPS. First boot builds its cache once.",
+            "Lower TSO removes ARM64 memory barriers for higher base FPS. Each mode keeps its own AOT cache.",
             () -> showRadioDialog("CPU speed (TSO)",
-                new String[]{"Smart (Fastest - experimental, may crash)", "Balanced (Smart + store barriers)", "Strict (Safest - recommended)"},
-                new String[]{"1", "2", "3"},
+                new String[]{"No TSO (Max FPS - experimental)", "Smart (Fast - experimental)", "Balanced (Smart + store barriers)", "Strict (Safest - recommended)"},
+                new String[]{"0", "1", "2", "3"},
                 getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "3"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CPU_TSO, val).apply();

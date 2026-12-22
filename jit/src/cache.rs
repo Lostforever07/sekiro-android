@@ -250,6 +250,7 @@ fn load_cache_file(
                         | 0x140f7da60 | 0x140f7da80 | 0x140f7dac0 | 0x140f7dae0
                         | 0x140f80720 | 0x140f807b0 | 0x140f8c5a0 | 0x141046d10 | 0x140fb1a80 | 0x140fa8160 | 0x140fabe00
                         | 0x140205bf0 | 0x140274670 | 0x14027fb00 | 0x14037abd0 | 0x14037ae40
+                        | 0x14237a000 | 0x14237a230
                 );
                 valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
                 if is_gfx_cb {

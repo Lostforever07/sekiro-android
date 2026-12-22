@@ -650,8 +650,7 @@ public class PadView extends View implements TouchOverlay {
             Integer h = owner.get(id);
             owner.remove(id);
             if (a == MotionEvent.ACTION_CANCEL || a == MotionEvent.ACTION_UP) owner.clear();
-            if (h != null && h == -2 && !rsMoved && e.getEventTime() - rsT0 < 600)
-                SottrActivity.nativeTap(e.getX(idx) / getWidth(), e.getY(idx) / getHeight());
+            // Disabled empty-screen nativeTap mouse click: in Sekiro PC, LMB is Attack / Heavy Attack.
             if (h != null && h == -1) { lx = ly = 0; }
             if (h != null && h == -4) { rx = ry = 0; }
             if (owner.size() == 0) { lx = ly = rx = ry = 0; }
@@ -752,8 +751,8 @@ public class PadView extends View implements TouchOverlay {
                 if (m > 1) { dx /= m; dy /= m; }
                 if (dx != rx || -dy != ry) { rx = dx; ry = -dy; changed = true; }
             } else if (h == -2) {
-                if (Math.hypot(x - rsX0, y - rsY0) > Math.max(stickR * 0.15f, 12f)) rsMoved = true;
-                if (rsMoved) SottrActivity.nativeLook((x - lookX) * LOOK_GAIN * cameraSens / getWidth(), (y - lookY) * LOOK_GAIN * cameraSens / getHeight());
+                if (Math.hypot(x - rsX0, y - rsY0) > Math.max(stickR * 0.06f, 6f)) rsMoved = true;
+                if (rsMoved) SottrActivity.nativeLook((x - lookX) * LOOK_GAIN * cameraSens * 1.35f / getWidth(), (y - lookY) * LOOK_GAIN * cameraSens * 1.35f / getHeight());
                 lookX = x; lookY = y;
             }
         }
