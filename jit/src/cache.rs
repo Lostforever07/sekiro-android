@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT8";
+pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
 // v7: on-device precompiled AOT (logical-function bounds + complete
 // harvest closure + runtime entry + LDAPR in-memory rewrite), in the new
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 8;
+pub const CACHE_VERSION: u32 = 7;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -249,6 +249,7 @@ fn load_cache_file(
                     0x140f7d920 | 0x140f7d950 | 0x140f7d9b0 | 0x140f7d9f0 | 0x140f7da00 | 0x140f7da50
                         | 0x140f7da60 | 0x140f7da80 | 0x140f7dac0 | 0x140f7dae0
                         | 0x140f80720 | 0x140f807b0 | 0x140f8c5a0 | 0x141046d10 | 0x140fb1a80 | 0x140fa8160 | 0x140fabe00
+                        | 0x140205bf0 | 0x140274670 | 0x14027fb00 | 0x14037abd0 | 0x14037ae40
                 );
                 valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
                 if is_gfx_cb {

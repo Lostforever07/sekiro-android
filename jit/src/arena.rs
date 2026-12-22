@@ -7,26 +7,30 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-pub static CODE_TABLE_SLOTS_BASE: AtomicU64 = AtomicU64::new(0);
-
-pub const CACHE_SLOTS: usize = 1 << 21; // 2,097,152 slots (32 MiB, ~22% load for 461k Sekiro AOT functions)
-pub const CACHE_MASK: usize = CACHE_SLOTS - 1;
+const CACHE_SLOTS: usize = 1 << 20; // 1,048,576 slots (~16 MiB, 46% load for 486k Sekiro AOT functions)
+const CACHE_MASK: usize = CACHE_SLOTS - 1;
+const L1_SLOTS: usize = 32768; // 512 KiB per-thread direct-mapped cache (fits Cortex-X4 L2, cuts vtable misses)
+const L1_MASK: usize = L1_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
-#[inline(always)]
-pub const fn slot_hash(target: u64) -> usize {
-    ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 43) as usize & CACHE_MASK
+struct ThreadL1 {
+    gen: u64,
+    entries: [(u64, usize); L1_SLOTS],
 }
 
-#[repr(C)]
+thread_local! {
+    static L1_CACHE: core::cell::UnsafeCell<ThreadL1> = const {
+        core::cell::UnsafeCell::new(ThreadL1 {
+            gen: 0,
+            entries: [(0, 0); L1_SLOTS],
+        })
+    };
+}
+
 struct Slot {
     target: AtomicU64,
     fn_ptr: AtomicPtr<u8>,
 }
-
-const _: () = {
-    assert!(core::mem::size_of::<Slot>() == 16);
-};
 
 pub struct CodeTable {
     slots: Box<[Slot]>,
@@ -43,10 +47,8 @@ impl CodeTable {
                 fn_ptr: AtomicPtr::new(ptr::null_mut()),
             });
         }
-        let slots = v.into_boxed_slice();
-        CODE_TABLE_SLOTS_BASE.store(slots.as_ptr() as usize as u64, Ordering::Release);
         Self {
-            slots,
+            slots: v.into_boxed_slice(),
             gen: AtomicU64::new(1),
             fallback: Mutex::new(HashMap::new()),
         }
@@ -54,7 +56,12 @@ impl CodeTable {
 
     #[inline(always)]
     fn hash(target: u64) -> usize {
-        slot_hash(target)
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 44) as usize & CACHE_MASK
+    }
+
+    #[inline(always)]
+    fn l1_idx(target: u64) -> usize {
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 49) as usize & L1_MASK
     }
 
     #[inline(always)]
@@ -66,6 +73,24 @@ impl CodeTable {
 
     #[inline(always)]
     pub fn get_tagged(&self, target: u64) -> Option<(SeNtFn64, bool)> {
+        let cur_gen = self.gen.load(Ordering::Relaxed);
+        let idx = Self::l1_idx(target);
+        if let Some(hit) = L1_CACHE.with(|cell| unsafe {
+            let l1 = &mut *cell.get();
+            if l1.gen == cur_gen {
+                let (k, raw) = *l1.entries.get_unchecked(idx);
+                if k == target && raw != 0 {
+                    return Some(Self::unpack(raw));
+                }
+            } else {
+                l1.entries.fill((0, 0));
+                l1.gen = cur_gen;
+            }
+            None
+        }) {
+            return Some(hit);
+        }
+
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
         let k0 = slot0.target.load(Ordering::Relaxed);
@@ -77,6 +102,10 @@ impl CodeTable {
         } else {
             self.get_slow_raw(target, h)?
         };
+        L1_CACHE.with(|cell| unsafe {
+            let l1 = &mut *cell.get();
+            *l1.entries.get_unchecked_mut(idx) = (target, raw);
+        });
         Some(Self::unpack(raw))
     }
 

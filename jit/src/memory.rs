@@ -44,11 +44,9 @@ pub enum HelperId {
     X87Op = 19,
     Unsupported = 20,
     CallNtDirect = 21,
-    CodeTableSlotsBase = 22,
-    NtFinishCall = 23,
 }
 
-pub const HELPER_COUNT: usize = 24;
+pub const HELPER_COUNT: usize = 22;
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -76,8 +74,6 @@ pub fn helper_address(id: u16) -> Option<u64> {
         19 => se_jit_x87_op as *const () as usize,
         20 => se_jit_unsupported as *const () as usize,
         21 => se_jit_call_nt_direct as *const () as usize,
-        22 => crate::arena::CODE_TABLE_SLOTS_BASE.load(core::sync::atomic::Ordering::Acquire) as usize,
-        23 => se_jit_nt_finish_call as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -499,22 +495,7 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     SE_OK
 }
 
-#[cold]
-#[inline(never)]
-#[no_mangle]
-pub unsafe extern "C" fn se_jit_nt_finish_call(c: *mut SeCpu, rc: i64, resume: u64) -> i32 {
-    nt_finish_call(c, rc as i32, resume)
-}
-
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
-
-#[no_mangle]
-pub unsafe extern "C" fn w64_jit_prof_snapshot(out: *mut u64) {
-    if !out.is_null() {
-        for i in 0..4 { *out.add(i) = 0; }
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
     let cpu = &mut *c;
@@ -1050,4 +1031,11 @@ pub unsafe extern "C" fn se_jit_x87_op(c: *mut SeCpu, op: u32, addr_or_reg: u64,
         }
     });
     (*c).error
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_prof_snapshot(out: *mut u64) {
+    if !out.is_null() {
+        for i in 0..4 { *out.add(i) = 0; }
+    }
 }

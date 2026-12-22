@@ -1749,107 +1749,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().return_(&[rc]);
     }
 
-    pub(crate) fn emit_call_nt_inline(&mut self, target_pc: u64, resume_pc: u64) {
-        self.flush_state_for_call_or_ret();
-        let mf = mf_trusted();
-        let slot_off = (crate::arena::slot_hash(target_pc) * 16) as i64;
-        let base = self.helper_ptr(HelperId::CodeTableSlotsBase);
-        let slot_addr = self.b.ins().iadd_imm(base, slot_off);
-        let slot_k = self.b.ins().load(types::I64, mf, slot_addr, 0);
-        let slot_raw = self.b.ins().load(types::I64, mf, slot_addr, 8);
-
-        let k_ok = self.b.ins().icmp_imm(IntCC::Equal, slot_k, target_pc as i64);
-        let raw_nz = self.b.ins().icmp_imm(IntCC::NotEqual, slot_raw, 0);
-        let eh_bit = self.b.ins().band_imm(slot_raw, 1);
-        let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
-        let err = self.b.ins().load(types::I32, mf, self.cpu, 440);
-        let err_ok = self.b.ins().icmp_imm(IntCC::Equal, err, SE_OK as i64);
-        let depth = self.b.ins().load(types::I32, mf, self.cpu, 456);
-        let limit = self.b.ins().load(types::I32, mf, self.cpu, 460);
-        let depth_ok = self.b.ins().icmp(IntCC::UnsignedLessThan, depth, limit);
-
-        let ok1 = self.b.ins().band(k_ok, raw_nz);
-        let ok2 = self.b.ins().band(no_eh, err_ok);
-        let ok3 = self.b.ins().band(ok1, ok2);
-        let fast_ok = self.b.ins().band(ok3, depth_ok);
-
-        let fast_blk = self.b.create_block();
-        let slow_blk = self.b.create_block();
-        let fast_ok_blk = self.b.create_block();
-        let finish_blk = self.b.create_block();
-        let fin_err_blk = self.b.create_block();
-        let slow_err_blk = self.b.create_block();
-        let done_blk = self.b.create_block();
-        self.b.set_cold_block(slow_blk);
-        self.b.set_cold_block(finish_blk);
-        self.b.set_cold_block(fin_err_blk);
-        self.b.set_cold_block(slow_err_blk);
-
-        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-        // Fast path: inline push resume_pc, bump call_depth, direct ARM64 BLR
-        self.b.switch_to_block(fast_blk);
-        self.b.seal_block(fast_blk);
-        let rsp = self.b.ins().load(types::I64, mf, self.cpu, 32);
-        let new_rsp = self.b.ins().iadd_imm(rsp, -8);
-        self.b.ins().store(mf, new_rsp, self.cpu, 32);
-        let res_v = self.b.ins().iconst(types::I64, resume_pc as i64);
-        self.b.ins().store(MachMemFlags::new(), res_v, new_rsp, 0);
-        let depth_inc = self.b.ins().iadd_imm(depth, 1);
-        self.b.ins().store(mf, depth_inc, self.cpu, 456);
-
-        let call = self.b.ins().call_indirect(self.sig_cpu_i32, slot_raw, &[self.cpu]);
-        let rc = self.b.inst_results(call)[0];
-        let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
-        let cur_rip = self.b.ins().load(types::I64, mf, self.cpu, 128);
-        let rip_ok = self.b.ins().icmp_imm(IntCC::Equal, cur_rip, resume_pc as i64);
-        let ret_ok = self.b.ins().band(rc_ok, rip_ok);
-        self.b.ins().brif(ret_ok, fast_ok_blk, &[], finish_blk, &[]);
-
-        // Normal return: decrement call_depth and continue
-        self.b.switch_to_block(fast_ok_blk);
-        self.b.seal_block(fast_ok_blk);
-        let d_after = self.b.ins().load(types::I32, mf, self.cpu, 456);
-        let d_dec = self.b.ins().iadd_imm(d_after, -1);
-        self.b.ins().store(mf, d_dec, self.cpu, 456);
-        self.b.ins().jump(done_blk, &[]);
-
-        // Cold return (SE_TAIL_PENDING / error / longjmp)
-        self.b.switch_to_block(finish_blk);
-        self.b.seal_block(finish_blk);
-        let fin_fn = self.helper_ptr(HelperId::NtFinishCall);
-        let rc64 = self.b.ins().sextend(types::I64, rc);
-        let res_v2 = self.b.ins().iconst(types::I64, resume_pc as i64);
-        let fin_call = self.b.ins().call_indirect(self.sig_call_guest, fin_fn, &[self.cpu, rc64, res_v2]);
-        let fin_rc = self.b.inst_results(fin_call)[0];
-        let fin_ok = self.b.ins().icmp_imm(IntCC::Equal, fin_rc, SE_OK as i64);
-        self.b.ins().brif(fin_ok, done_blk, &[], fin_err_blk, &[]);
-
-        self.b.switch_to_block(fin_err_blk);
-        self.b.seal_block(fin_err_blk);
-        self.b.ins().return_(&[fin_rc]);
-
-        // Slow path: collision, has_eh, or uncompiled target
-        self.b.switch_to_block(slow_blk);
-        self.b.seal_block(slow_blk);
-        let slow_fn = self.helper_ptr(HelperId::CallNtDirect);
-        let tv = self.b.ins().iconst(types::I64, target_pc as i64);
-        let res_v3 = self.b.ins().iconst(types::I64, resume_pc as i64);
-        let sc = self.b.ins().call_indirect(self.sig_call_guest, slow_fn, &[self.cpu, tv, res_v3]);
-        let sc_rc = self.b.inst_results(sc)[0];
-        let sc_ok = self.b.ins().icmp_imm(IntCC::Equal, sc_rc, SE_OK as i64);
-        self.b.ins().brif(sc_ok, done_blk, &[], slow_err_blk, &[]);
-
-        self.b.switch_to_block(slow_err_blk);
-        self.b.seal_block(slow_err_blk);
-        self.b.ins().return_(&[sc_rc]);
-
-        self.b.switch_to_block(done_blk);
-        self.b.seal_block(done_blk);
-        let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
-        self.load_state_from_cpu_ex(reload_flags);
-    }
-
     pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
         self.flush_state_for_call_or_ret();
         let id = if self.identity_mem {
@@ -3060,13 +2959,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Call => {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
-                    let in_code = (0x14000_0000..0x20000_0000).contains(&t);
-                    if self.identity_mem && in_code {
-                        self.emit_call_nt_inline(t, next_pc);
-                    } else {
-                        let tv = self.b.ins().iconst(types::I64, t as i64);
-                        self.emit_call_ex(tv, next_pc, in_code);
-                    }
+                    let tv = self.b.ins().iconst(types::I64, t as i64);
+                    self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
                 } else {
                     let tv = self.read_op(ins, 0, 8);
                     self.emit_call_ex(tv, next_pc, false);

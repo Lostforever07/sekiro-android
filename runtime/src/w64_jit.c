@@ -349,7 +349,17 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
             }
         }
     }
-    if (cv[5]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da80, "Shadows");
+    if (cv[5]  == 0) {
+        sekiro_patch_cb_off(base, img_size, 0xf7da80, "Shadows");
+        static const uint8_t k_csm[6]   = {0x48,0x8b,0xc4,0x55,0x56,0x57};
+        static const uint8_t k_dls[7]   = {0x48,0x8b,0xc4,0x55,0x57,0x41,0x56};
+        static const uint8_t k_sss[14]  = {0x48,0x8b,0xc4,0x48,0x83,0xec,0x58,0x80,0xb9,0xb0,0x00,0x00,0x00,0x00};
+        static const uint8_t k_sgsh[7]  = {0x4c,0x8b,0xdc,0x49,0x89,0x5b,0x08};
+        sekiro_patch_ret_fn(base, img_size, 0x205bf0, k_csm,  sizeof(k_csm),  "SHADOW_CASCADED");
+        sekiro_patch_ret_fn(base, img_size, 0x274670, k_dls,  sizeof(k_dls),  "SHADOW_DYN_LIGHT");
+        sekiro_patch_ret_fn(base, img_size, 0x27fb00, k_sss,  sizeof(k_sss),  "SHADOW_SCREEN_SPACE");
+        sekiro_patch_ret_fn(base, img_size, 0x37abd0, k_sgsh, sizeof(k_sgsh), "SHADOW_SG_SCENE");
+    }
     if (cv[7]  == 0 && img_size > 0xf80720ULL + 30) {
         uint8_t *fn = (uint8_t *)(uintptr_t)(base + 0xf80720ULL);
         static const uint8_t sig[30] = {
@@ -392,8 +402,12 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
         }
     }
     if (cv[8]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d9f0, "Decals");
-    if (cv[9]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
-    if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
+    if (cv[9]  == 0) {
+        sekiro_patch_cb_off(base, img_size, 0xf7d950, "Reflections");
+        static const uint8_t k_env[8] = {0x48,0x83,0xec,0x48,0x4c,0x89,0x41,0x28};
+        sekiro_patch_ret_fn(base, img_size, 0x37ae40, k_env, sizeof(k_env), "ENVMAP_SG_SCENE");
+    }
+if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
     if (cv[11] == 0) sekiro_patch_cb_off(base, img_size, 0xf7da60, "Shaders");
     if (cv[12] == 0 && img_size > 0xf7d9b0ULL + 17) {
         uint8_t *fn = (uint8_t *)(uintptr_t)(base + 0xf7d9b0ULL);
