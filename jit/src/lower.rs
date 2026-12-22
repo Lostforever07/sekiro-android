@@ -1344,10 +1344,36 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => types::I64,
                     _ => unreachable!(),
                 };
-                // Bare LDAR/LDAPR: hardware LSE2 handles unaligned within 16B;
-                // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
-                let v = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
-                return if size == 8 { v } else { self.b.ins().uextend(types::I64, v) };
+                let is_guest_dll = self.blocks.keys().next().copied().unwrap_or(0) >= 0x180000000;
+                if size == 1 || _known_aligned || !is_guest_dll {
+                    // Bare LDAR/LDAPR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
+                    // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
+                    let v = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
+                    return if size == 8 { v } else { self.b.ins().uextend(types::I64, v) };
+                }
+                let mask_v = self.and_imm(addr, (size - 1) as u64);
+                let aligned = self.b.ins().icmp_imm(IntCC::Equal, mask_v, 0);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(aligned, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                let fv = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
+                let fv64 = if size == 8 { fv } else { self.b.ins().uextend(types::I64, fv) };
+                self.b.ins().jump(merge_blk, &[fv64.into()]);
+                self.b.seal_block(fast_blk);
+                self.b.switch_to_block(slow_blk);
+                self.b.ins().fence();
+                let sv = self.b.ins().load(ty, MachMemFlags::new(), addr, 0);
+                self.b.ins().fence();
+                let sv64 = if size == 8 { sv } else { self.b.ins().uextend(types::I64, sv) };
+                self.b.ins().jump(merge_blk, &[sv64.into()]);
+                self.b.seal_block(slow_blk);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                return self.b.block_params(merge_blk)[0];
             }
             let mf = MachMemFlags::new();
             return match size {
@@ -1394,9 +1420,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => val,
                     _ => unreachable!(),
                 };
-                // Bare STLR: hardware LSE2 handles unaligned within 16B;
-                // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
+                let is_guest_dll = self.blocks.keys().next().copied().unwrap_or(0) >= 0x180000000;
+                if size == 1 || _known_aligned || !is_guest_dll {
+                    // Bare STLR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
+                    // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
+                    self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
+                    return;
+                }
+                let mask_v = self.and_imm(addr, (size - 1) as u64);
+                let aligned = self.b.ins().icmp_imm(IntCC::Equal, mask_v, 0);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                self.b.set_cold_block(slow_blk);
+                let merge_blk = self.b.create_block();
+                self.b.ins().brif(aligned, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
                 self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
+                self.b.ins().jump(merge_blk, &[]);
+                self.b.seal_block(fast_blk);
+                self.b.switch_to_block(slow_blk);
+                self.b.ins().fence();
+                self.b.ins().store(MachMemFlags::new(), v_ty, addr, 0);
+                self.b.ins().fence();
+                self.b.ins().jump(merge_blk, &[]);
+                self.b.seal_block(slow_blk);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
                 return;
             }
             let mf = MachMemFlags::new();

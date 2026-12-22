@@ -67,21 +67,33 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
             unsigned rt = insn & 31u;
             size_t nbytes = (size_t)1u << sz_bits;
             uintptr_t addr = (rn == 31u) ? (uintptr_t)mc->sp : (uintptr_t)mc->regs[rn];
-            if (op == 0x089FFC00u) {
-                /* STLR / STLRH */
-                uint64_t val = (rt == 31u) ? 0ull : (uint64_t)mc->regs[rt];
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                memcpy((void *)addr, &val, nbytes);
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                mc->pc += 4;
-                return;
-            } else if (op == 0x08DFFC00u || op == 0x38BFC000u) {
-                /* LDAR / LDARH / LDAPR / LDAPRH */
-                uint64_t val = 0;
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                memcpy(&val, (const void *)addr, nbytes);
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                if (rt != 31u) mc->regs[rt] = val;
+            if (op == 0x089FFC00u || op == 0x08DFFC00u || op == 0x38BFC000u) {
+                static unsigned long long g_sigbus_emul = 0;
+                unsigned long long hits = __atomic_add_fetch(&g_sigbus_emul, 1ull, __ATOMIC_RELAXED);
+                if (hits == 1 || hits == 100 || hits == 1000 || (hits % 10000) == 0) {
+                    uint64_t gva = 0;
+                    size_t goff = 0;
+#ifdef W64_LAZY_JIT
+                    extern uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
+                    gva = w64_jit_lookup_host_pc((size_t)(uintptr_t)mc->pc, &goff);
+#endif
+                    fprintf(stderr, "[sigbus] emul hits=%llu op=0x%08x sz=%zu addr=%#llx guest_fn=%#llx+%#zx\n",
+                            hits, insn, nbytes, (unsigned long long)addr, (unsigned long long)gva, goff);
+                }
+                if (op == 0x089FFC00u) {
+                    /* STLR / STLRH */
+                    uint64_t val = (rt == 31u) ? 0ull : (uint64_t)mc->regs[rt];
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    memcpy((void *)addr, &val, nbytes);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                } else {
+                    /* LDAR / LDARH / LDAPR / LDAPRH */
+                    uint64_t val = 0;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    memcpy(&val, (const void *)addr, nbytes);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (rt != 31u) mc->regs[rt] = val;
+                }
                 mc->pc += 4;
                 return;
             }
