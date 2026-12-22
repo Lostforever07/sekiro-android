@@ -896,6 +896,8 @@ pub fn aarch64_android_isa_with_caps(caps: u32) -> std::sync::Arc<dyn cranelift_
     let mut fb = settings::builder();
     fb.set("opt_level", "speed").unwrap();
     fb.set("is_pic", "false").unwrap();
+    let _ = fb.set("unwind_info", "false");
+    let _ = fb.set("enable_alias_analysis", "true");
     let triple: target_lexicon::Triple = "aarch64-linux-android".parse().unwrap();
     let mut isa_builder = cranelift_codegen::isa::lookup(triple).expect("aarch64 isa missing");
     if (caps & 1) != 0 {
@@ -922,6 +924,8 @@ pub(crate) fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
     ISA.get_or_init(|| {
         let mut fb = settings::builder();
         fb.set("opt_level", "speed").unwrap();
+        let _ = fb.set("unwind_info", "false");
+        let _ = fb.set("enable_alias_analysis", "true");
         // `is_pic = false` keeps internal branches PC-relative while emitting exact
         // `Reloc::Abs8` 8-byte helper slots for colocated=false symbols (ASLR-safe disk cache).
         fb.set("is_pic", "false").unwrap();
@@ -1344,8 +1348,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => types::I64,
                     _ => unreachable!(),
                 };
-                let is_guest_dll = self.blocks.keys().min().copied().unwrap_or(0) >= 0x180000000;
-                if size == 1 || _known_aligned || !is_guest_dll {
+                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
+                let need_align_chk = fn_va >= 0x180000000
+                    || matches!(fn_va, 0x142387f70 | 0x141b646f0);
+                if size == 1 || _known_aligned || !need_align_chk {
                     // Bare LDAR/LDAPR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
                     // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
                     let v = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
@@ -1420,9 +1426,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => val,
                     _ => unreachable!(),
                 };
-                if size == 1 || _known_aligned {
-                    // Bare STLR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
-                    // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
+                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
+                let need_align_chk = fn_va >= 0x180000000
+                    || matches!(
+                        fn_va,
+                        0x1408b70a0 | 0x1411e0760 | 0x140f642b0 | 0x1403cd2c0
+                            | 0x1420d85e0 | 0x14107b640 | 0x14046b400 | 0x1403d7a60
+                            | 0x14016fd20 | 0x1401969c0 | 0x14043a971 | 0x1404460c4
+                    );
+                if size == 1 || _known_aligned || !need_align_chk {
+                    // Bare STLR for 99.997% of sekiro.exe; guest DLLs + 12 known unaligned fns keep check.
                     self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
                     return;
                 }

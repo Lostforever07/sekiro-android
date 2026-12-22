@@ -12,6 +12,12 @@
 #include <ctime>
 #include <algorithm>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <sched.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#endif
 
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
@@ -944,6 +950,67 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
             }
         }
+#ifdef __ANDROID__
+        {
+            typedef void* (*fn_get_mgr)(void);
+            typedef void* (*fn_create)(void*, const int32_t*, size_t, int64_t);
+            typedef int   (*fn_report)(void*, int64_t);
+            static int perf_init = 0;
+            static void* adpf_sess = nullptr;
+            static fn_report adpf_report = nullptr;
+            if (!perf_init) {
+                perf_init = 1;
+                int32_t tid = (int32_t)syscall(SYS_gettid);
+                void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+                if (lib) {
+                    auto gm = (fn_get_mgr)dlsym(lib, "APerformanceHint_getManager");
+                    auto cs = (fn_create)dlsym(lib, "APerformanceHint_createSession");
+                    adpf_report = (fn_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+                    if (gm && cs && adpf_report) {
+                        void* mgr = gm();
+                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 16666667LL);
+                    }
+                }
+                unsigned long big_mask = 0;
+                long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                if (ncpu > 2 && ncpu <= 64) {
+                    long freqs[64] = {0};
+                    long min_f = 0, max_f = 0;
+                    for (long c = 0; c < ncpu; c++) {
+                        char fp[96];
+                        snprintf(fp, sizeof(fp), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+                        FILE* f = fopen(fp, "r");
+                        if (f) {
+                            if (fscanf(f, "%ld", &freqs[c]) == 1 && freqs[c] > 0) {
+                                if (!min_f || freqs[c] < min_f) min_f = freqs[c];
+                                if (freqs[c] > max_f) max_f = freqs[c];
+                            }
+                            fclose(f);
+                        }
+                    }
+                    if (max_f > min_f && min_f > 0) {
+                        cpu_set_t set;
+                        CPU_ZERO(&set);
+                        for (long c = 0; c < ncpu; c++) {
+                            if (freqs[c] > min_f) {
+                                CPU_SET((int)c, &set);
+                                big_mask |= (1UL << c);
+                            }
+                        }
+                        if (big_mask) sched_setaffinity(0, sizeof(set), &set);
+                    }
+                }
+                w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx",
+                              tid, adpf_sess ? "ok" : "null", big_mask);
+            }
+            if (adpf_sess && adpf_report && prev_t && pt1 > prev_t) {
+                int64_t dur_ns = (int64_t)(pt1 - prev_t) * 1000LL;
+                if (dur_ns > 0 && dur_ns < 500000000LL) {
+                    adpf_report(adpf_sess, dur_ns);
+                }
+            }
+        }
+#endif
         prev_t = pt1;
     }
     if (hr != S_OK && !(flags & DXGI_PRESENT_TEST)) {
