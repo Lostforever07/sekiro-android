@@ -590,7 +590,7 @@ typedef struct {
     _Atomic uint32_t waiters;   /* threads entering/in FUTEX_WAIT(&state, ...) */
     _Atomic uint32_t wwait;     /* writers waiting to acquire (writer preference) */
 } srw_t;
-typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
+typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; _Atomic uint32_t waiters; } cond_t;
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static srw_t *srw_of(uint64_t p)
@@ -777,10 +777,12 @@ static void SleepConditionVariableSRW_(CPU *c)
     uint32_t ms = AU(2), shared = AU(3) & 1;
     uint64_t deadline = wait_deadline(ms);
     pthread_mutex_lock(&cv->m);
+    atomic_fetch_add_explicit(&cv->waiters, 1, memory_order_seq_cst);
     uint64_t seq = cv->seq;
     if (shared) srw_unlock_s(s); else srw_unlock_x(s);
     int to = 0;
     while (cv->seq == seq && !to) to = timed_wait_until(&cv->cv, &cv->m, deadline) == ETIMEDOUT;
+    atomic_fetch_sub_explicit(&cv->waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&cv->m);
     if (shared) srw_lock_s(s); else srw_lock_x(s);
     if (to) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
@@ -789,12 +791,14 @@ static void SleepConditionVariableSRW_(CPU *c)
 static void WakeConditionVariable_(CPU *c)
 {
     cond_t *cv = cond_of(A(0));
+    if (__builtin_expect(atomic_load_explicit(&cv->waiters, memory_order_seq_cst) == 0, 1)) RETV();
     pthread_mutex_lock(&cv->m); cv->seq++; pthread_cond_signal(&cv->cv); pthread_mutex_unlock(&cv->m);
     RETV();
 }
 static void WakeAllConditionVariable_(CPU *c)
 {
     cond_t *cv = cond_of(A(0));
+    if (__builtin_expect(atomic_load_explicit(&cv->waiters, memory_order_seq_cst) == 0, 1)) RETV();
     pthread_mutex_lock(&cv->m); cv->seq++; pthread_cond_broadcast(&cv->cv); pthread_mutex_unlock(&cv->m);
     RETV();
 }
@@ -811,12 +815,14 @@ static void SleepConditionVariableCS_(CPU *c)
     uint32_t rec = m->rec ? m->rec : 1;
     uint64_t deadline = wait_deadline(ms);
     pthread_mutex_lock(&cv->m);
+    atomic_fetch_add_explicit(&cv->waiters, 1, memory_order_seq_cst);
     uint64_t seq = cv->seq;
     wr32(cs + 0xC, 0); wr64(cs + 0x10, 0);
     m->rec = 1;
     cs_leave(m);
     int to = 0;
     while (cv->seq == seq && !to) to = timed_wait_until(&cv->cv, &cv->m, deadline) == ETIMEDOUT;
+    atomic_fetch_sub_explicit(&cv->waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&cv->m);
     cs_enter(m, me);
     m->rec = rec;

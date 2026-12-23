@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 const CACHE_SLOTS: usize = 1 << 20; // 1,048,576 slots (~16 MiB, 46% load for 486k Sekiro AOT functions)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
-const L1_SLOTS: usize = 32768; // 512 KiB per-thread direct-mapped cache (fits Cortex-X4 L2, cuts vtable misses)
+const L1_SLOTS: usize = 8192; // 128 KiB per-thread direct-mapped cache (matches code-l1=8192, lower L1d/L2 pressure)
 const L1_MASK: usize = L1_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
@@ -73,7 +73,7 @@ impl CodeTable {
 
     #[inline(always)]
     fn l1_idx(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 49) as usize & L1_MASK
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & L1_MASK
     }
 
     #[inline(always)]

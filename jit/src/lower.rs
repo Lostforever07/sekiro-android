@@ -712,6 +712,37 @@ pub fn rewrite_ldar_to_ldapr(bytes: &mut [u8], relocs: &[(u32, u16)], direct_cal
     n
 }
 
+/// Perf #47: rewrite ARM64 `DMB ISH` (0xD5033BBF) -> `DMB ISHST` (0xD5033ABF)
+/// in verified non-sync, non-spin functions where the only fences are block-exit
+/// TSO store flushes. `DMB ISHST` orders Store->Store without stalling loads.
+pub fn rewrite_dmb_ish_to_ishst(bytes: &mut [u8], relocs: &[(u32, u16)], direct_calls: &[(u32, u32)]) -> u64 {
+    const DMB_ISH: u32 = 0xD503_3BBF;
+    const DMB_ISHST: u32 = 0xD503_3ABF;
+    let mut slots: Vec<usize> = Vec::with_capacity(relocs.len() + direct_calls.len());
+    slots.extend(relocs.iter().map(|&(r, _)| r as usize));
+    slots.extend(direct_calls.iter().map(|&(r, _)| r as usize));
+    slots.sort_unstable();
+    let mut si = 0usize;
+    let mut n = 0u64;
+    let mut off = 0usize;
+    while off + 4 <= bytes.len() {
+        while si < slots.len() && slots[si] + 8 <= off {
+            si += 1;
+        }
+        if si < slots.len() && off >= slots[si] && off < slots[si] + 8 {
+            off += 4;
+            continue;
+        }
+        let w = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if w == DMB_ISH {
+            bytes[off..off + 4].copy_from_slice(&DMB_ISHST.to_le_bytes());
+            n += 1;
+        }
+        off += 4;
+    }
+    n
+}
+
 /// Patch all 8-byte helper slots in `bytes` with current-process helper addresses.
 pub fn patch_relocs(bytes: &mut [u8], relocs: &[(u32, u16)]) -> Result<(), String> {
     patch_relocs_ex(bytes, relocs, &[])
@@ -974,6 +1005,52 @@ pub(crate) fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
         isa_builder
             .finish(flags)
             .expect("failed to build host TargetIsa")
+    })
+    .as_ref()
+}
+
+/// Perf #47: compact `speed_and_size` TargetIsa for large/cold functions (> 256 insns)
+/// to reduce Cortex-X4 L1i/L2 instruction-cache pressure and AOT code footprint.
+pub(crate) fn host_isa_size() -> &'static dyn cranelift_codegen::isa::TargetIsa {
+    static ISA: OnceLock<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>> = OnceLock::new();
+    ISA.get_or_init(|| {
+        let mut fb = settings::builder();
+        fb.set("opt_level", "speed_and_size").unwrap();
+        let _ = fb.set("unwind_info", "false");
+        let _ = fb.set("enable_alias_analysis", "true");
+        let _ = fb.set("preserve_frame_pointers", "false");
+        let _ = fb.set("enable_verifier", "false");
+        let _ = fb.set("enable_heap_access_spectre_mitigation", "false");
+        let _ = fb.set("enable_table_access_spectre_mitigation", "false");
+        fb.set("is_pic", "false").unwrap();
+        #[allow(unused_mut)]
+        let mut isa_builder = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
+            .expect("unsupported host arch");
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = isa_builder.enable("has_sse3");
+            let _ = isa_builder.enable("has_ssse3");
+            let _ = isa_builder.enable("has_sse41");
+            let _ = isa_builder.enable("has_sse42");
+            let _ = isa_builder.enable("has_popcnt");
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let caps = host_arm64_caps();
+            if (caps & 1) != 0 {
+                let _ = isa_builder.enable("has_lse");
+            }
+            if (caps & 2) != 0 {
+                let _ = isa_builder.enable("has_fp16");
+            }
+            if (caps & 4) != 0 {
+                let _ = isa_builder.enable("has_dotprod");
+            }
+        }
+        let flags = settings::Flags::new(fb);
+        isa_builder
+            .finish(flags)
+            .expect("failed to build host size TargetIsa")
     })
     .as_ref()
 }
@@ -1463,15 +1540,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     8 => val,
                     _ => unreachable!(),
                 };
-                if size == 1 || _known_aligned {
-                    // Single-instruction STLR: byte stores and compile-time aligned RIP-relative globals never SIGBUS.
-                    self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
-                    return;
-                }
                 if self.arm_tso_mode == 2 && !self.is_sync_func && !self.cur_blk_is_spin {
-                    // Perf #42: Plain STR (0 branches, 0 extra blocks, 0 SIGBUS) + batched DMB ISH at block exit/CALL/RET.
+                    // Perf #42/#47: Plain STRB/STRH/STR (0 branches, 0 per-store STLR, 0 SIGBUS) +
+                    // batched DMB ISHST at block exit/CALL/RET.
                     self.b.ins().store(MachMemFlags::new(), v_ty, addr, 0);
                     self.cur_blk_dirty_store = true;
+                    return;
+                }
+                if size == 1 || _known_aligned {
+                    // Single-instruction STLR for sync/spin functions: byte and aligned RIP globals never SIGBUS.
+                    self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
                     return;
                 }
                 let mask_v = self.and_imm(addr, (size - 1) as u64);
@@ -3932,7 +4010,12 @@ pub fn compile_function(
     stop_pc: u64,
     identity_mem: bool,
 ) -> Result<CompiledCode, String> {
-    compile_function_for_isa(decoded, stop_pc, identity_mem, host_isa())
+    let isa = if decoded.instructions.len() > 256 {
+        host_isa_size()
+    } else {
+        host_isa()
+    };
+    compile_function_for_isa(decoded, stop_pc, identity_mem, isa)
 }
 
 /// Compile a decoded x86-64 function for an explicit Cranelift `TargetIsa` (e.g. `aarch64-linux-android`).
@@ -4140,7 +4223,7 @@ pub fn compile_function_for_isa_with_tso(
         b.finalize(isa.frontend_config());
     }
 
-    let (bytes, raw_relocs) = {
+    let (mut bytes, raw_relocs) = {
         let compiled = ctx
             .compile(isa, &mut Default::default())
             .map_err(|e| format!("cranelift compile error: {e:?}"))?;
@@ -4179,6 +4262,14 @@ pub fn compile_function_for_isa_with_tso(
         }
     }
 
+    if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_))
+        && tso_mode == 2
+        && !is_sync_func
+        && spin_blocks.is_empty()
+    {
+        rewrite_dmb_ish_to_ishst(&mut bytes, &relocs, &direct_calls);
+    }
+
     Ok(CompiledCode { bytes, relocs, direct_calls })
 }
 
@@ -4188,6 +4279,30 @@ mod tests {
     use crate::arena::WxArena;
     use iced_x86::{Decoder, DecoderOptions};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn dmb_ish_to_ishst_rewrite() {
+        let dmb_ish: u32 = 0xD503_3BBF;
+        let dmb_ishst: u32 = 0xD503_3ABF;
+        let nop: u32 = 0xD503_201F;
+        let words = [
+            dmb_ish, // rewritten
+            nop,     // untouched
+            dmb_ish, // inside reloc slot: untouched
+            dmb_ish, // second half of reloc slot: untouched
+            dmb_ish, // inside direct_call slot: untouched
+            dmb_ish, // second half of direct_call slot: untouched
+            dmb_ish, // rewritten
+        ];
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let n = rewrite_dmb_ish_to_ishst(&mut bytes, &[(8, 0)], &[(16, 0x1000)]);
+        assert_eq!(n, 2);
+        let out: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(out, vec![dmb_ishst, nop, dmb_ish, dmb_ish, dmb_ish, dmb_ish, dmb_ishst]);
+    }
 
     #[test]
     fn ldar_to_ldapr_rewrite() {
