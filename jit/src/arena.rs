@@ -139,6 +139,27 @@ impl CodeTable {
         self.fallback.lock().unwrap().get(&target).copied()
     }
 
+    pub fn invalidate(&self, target: u64) -> bool {
+        let mut removed = false;
+        let h = Self::hash(target);
+        for probe in 0..8 {
+            let slot = &self.slots[(h + probe) & CACHE_MASK];
+            let k = slot.target.load(Ordering::Relaxed);
+            if k == target {
+                if !slot.fn_ptr.swap(ptr::null_mut(), Ordering::AcqRel).is_null() {
+                    removed = true;
+                }
+                break;
+            } else if k == 0 {
+                break;
+            }
+        }
+        if self.fallback.lock().unwrap().remove(&target).is_some() {
+            removed = true;
+        }
+        removed
+    }
+
     pub fn insert_tagged(&self, target: u64, func: SeNtFn64, has_eh: bool) {
         let raw = (func as usize) | (has_eh as usize);
         let ptr_val = raw as *mut u8;

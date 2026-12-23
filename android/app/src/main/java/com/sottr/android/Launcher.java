@@ -2712,73 +2712,120 @@ public class Launcher extends Activity {
 
     private void showCustomGraphicsDialog(Runnable onSaved) {
         final String[] names = {
-            "Texture filtering", "Anti-aliasing", "Ambient occlusion (SSAO)",
-            "Depth of field", "Motion blur", "Shadows", "Lighting", "Effects",
-            "Decals", "Reflections", "Water", "Shaders", "Volumetric effects"
+            "Texture filtering",
+            "Anti-aliasing",
+            "Ambient occlusion (SSAO)",
+            "Lens effects (DoF)",
+            "Motion blur",
+            "Shadows (Sun + Above + Light)",
+            "Dynamic lights",
+            "Map effects",
+            "Far detail (50m cutoff when OFF)",
+            "Reflections (SSR + Env + Wet)",
+            "Water ripples + physics",
+            "Skin / Shaders",
+            "Light scatter (Volumetric)"
         };
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        final int[] vals = {1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1, 0};
+        final int[] vals = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
         String saved = p.getString(PREF_CUSTOM_GFX, "");
         if (saved != null && !saved.isEmpty()) {
             String[] parts = saved.split(",");
             for (int i = 0; i < Math.min(13, parts.length); i++) {
-                try { vals[i] = Math.max(0, Math.min(3, Integer.parseInt(parts[i].trim()))); } catch (Exception ignored) {}
+                try {
+                    int v = Integer.parseInt(parts[i].trim());
+                    vals[i] = (v > 0) ? 1 : 0;
+                } catch (Exception ignored) {}
             }
         }
+
         final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(u(34), u(26), u(34), u(20));
+        box.setPadding(u(34), u(24), u(34), u(18));
         box.setBackground(rounded(Color.rgb(19, 30, 27), Color.argb(120, 230, 198, 122), 20));
 
-        TextView tvH = uiText(34, Color.rgb(242, 237, 226));
+        TextView tvH = uiText(32, Color.rgb(242, 237, 226));
         tvH.setTypeface(uiFont, android.graphics.Typeface.BOLD);
-        tvH.setText("Custom graphics");
+        tvH.setText("Engine graphics (ON / OFF)");
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.bottomMargin = u(14);
+        hlp.bottomMargin = u(12);
         box.addView(tvH, hlp);
 
         ScrollView sv = new ScrollView(this);
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
+        final Button[] btns = new Button[names.length];
+
+        final Runnable styleBtn = () -> {
+            for (int k = 0; k < names.length; k++) {
+                Button b = btns[k];
+                if (b == null) continue;
+                boolean isOn = vals[k] != 0;
+                b.setText(names[k] + ": " + (isOn ? "ON" : "OFF"));
+                b.setTextColor(isOn ? Color.rgb(24, 18, 8) : Color.rgb(190, 196, 204));
+                b.setBackground(rounded(
+                        isOn ? Color.rgb(230, 198, 122) : Color.argb(220, 28, 36, 34),
+                        isOn ? Color.rgb(255, 226, 148) : Color.argb(110, 120, 134, 130), 10));
+            }
+        };
+
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
-            final TextView lbl = uiText(25, Color.rgb(236, 232, 222));
-            lbl.setText(names[idx] + ": " + vals[idx]);
-            list.addView(lbl);
-
-            android.widget.SeekBar sb = new android.widget.SeekBar(this);
-            sb.setMax(3);
-            sb.setProgress(vals[idx]);
-            sb.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.rgb(230, 198, 122)));
-            sb.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(230, 198, 122)));
-            sb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(64, 80, 74)));
-            sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(android.widget.SeekBar b, int prog, boolean fromUser) {
-                    vals[idx] = prog;
-                    lbl.setText(names[idx] + ": " + prog);
-                }
-                public void onStartTrackingTouch(android.widget.SeekBar b) {}
-                public void onStopTrackingTouch(android.widget.SeekBar b) {}
+            Button rowBtn = new Button(this);
+            rowBtn.setAllCaps(false);
+            rowBtn.setTypeface(uiFont, android.graphics.Typeface.BOLD);
+            rowBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(23));
+            rowBtn.setPadding(u(18), u(10), u(18), u(10));
+            rowBtn.setMinHeight(0);
+            rowBtn.setMinimumHeight(0);
+            rowBtn.setOnClickListener(v -> {
+                vals[idx] = (vals[idx] == 0) ? 1 : 0;
+                styleBtn.run();
             });
-            LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sblp.bottomMargin = u(14);
-            list.addView(sb, sblp);
+            btns[idx] = rowBtn;
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, u(64));
+            blp.bottomMargin = u(10);
+            list.addView(rowBtn, blp);
         }
+        styleBtn.run();
         sv.addView(list);
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, u(660));
+                ViewGroup.LayoutParams.MATCH_PARENT, u(620));
         box.addView(sv, svLp);
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.END);
+
+        Button allOff = new Button(this);
+        allOff.setText("All OFF");
+        allOff.setAllCaps(false);
+        allOff.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
+        allOff.setTextColor(Color.rgb(230, 198, 122));
+        allOff.setBackgroundColor(Color.TRANSPARENT);
+        allOff.setOnClickListener(v -> {
+            for (int i = 0; i < 13; i++) vals[i] = 0;
+            styleBtn.run();
+        });
+
+        Button allOn = new Button(this);
+        allOn.setText("All ON");
+        allOn.setAllCaps(false);
+        allOn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
+        allOn.setTextColor(Color.rgb(166, 179, 172));
+        allOn.setBackgroundColor(Color.TRANSPARENT);
+        allOn.setOnClickListener(v -> {
+            for (int i = 0; i < 13; i++) vals[i] = 1;
+            styleBtn.run();
+        });
+
         Button cancel = new Button(this);
         cancel.setText("Cancel");
         cancel.setAllCaps(false);
-        cancel.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(26));
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
         cancel.setTextColor(Color.rgb(166, 179, 172));
         cancel.setBackgroundColor(Color.TRANSPARENT);
         cancel.setOnClickListener(v -> { if (holder[0] != null) holder[0].dismiss(); });
@@ -2800,6 +2847,8 @@ public class Launcher extends Activity {
             if (holder[0] != null) holder[0].dismiss();
             if (onSaved != null) onSaved.run();
         });
+        actions.addView(allOff);
+        actions.addView(allOn);
         actions.addView(cancel);
         actions.addView(ok);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(

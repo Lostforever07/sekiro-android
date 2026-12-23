@@ -407,7 +407,7 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
         static const uint8_t k_env[8] = {0x48,0x83,0xec,0x48,0x4c,0x89,0x41,0x28};
         sekiro_patch_ret_fn(base, img_size, 0x37ae40, k_env, sizeof(k_env), "ENVMAP_SG_SCENE");
     }
-if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
+/* Water (cv[10]) intentionally untouched so water rendering/physics never break. */
     if (cv[11] == 0) sekiro_patch_cb_off(base, img_size, 0xf7da60, "Shaders");
     if (cv[12] == 0 && img_size > 0xf7d9b0ULL + 17) {
         uint8_t *fn = (uint8_t *)(uintptr_t)(base + 0xf7d9b0ULL);
@@ -430,6 +430,58 @@ if (cv[10] == 0) sekiro_patch_cb_off(base, img_size, 0xf7dac0, "Water");
     }
 }
 
+
+static void sekiro_patch_far_detail(uint64_t base, size_t img_size)
+{
+    int want_off = 0;
+    const char *preset = getenv("W64_GFX_PRESET");
+    const char *e_cgfx = getenv("W64_CUSTOM_GFX");
+    if (preset && strcmp(preset, "custom") == 0 && e_cgfx && *e_cgfx) {
+        int cv[13] = {1,1,0,0,0,1,1,1,1,1,1,1,0};
+        if (sscanf(e_cgfx, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                   &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
+                   &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) == 13) {
+            want_off = (cv[8] == 0) ? 1 : 0;
+        }
+    } else {
+        const char *e_lod = getenv("W64_GFX_LOD_LOW");
+        if (e_lod && e_lod[0] == '1') want_off = 1;
+    }
+    if (!want_off) return;
+    /* Verified sekiro.exe constructor at 0x1aa91c..0x1aa93b (right after memset(rdi+0x3d0, 0, 0xfa0)):
+     * sets [rdi+0x3ec]=1.0f, [rdi+0x3f1]=1 (ForceOverrideDrawDist), [rdi+0x3f4]=50.0f (OverrideDrawDist). */
+    const uint32_t rva = 0x1aa91c;
+    if ((size_t)rva + 31 > img_size) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)(base + rva);
+    static const uint8_t k_orig[31] = {
+        0x40,0x88,0xb7,0xe8,0x03,0x00,0x00,
+        0xc7,0x87,0xec,0x03,0x00,0x00,0x00,0x00,0x80,0x3f,
+        0x66,0x89,0xb7,0xf0,0x03,0x00,0x00,
+        0x48,0x89,0xb7,0xf4,0x03,0x00,0x00
+    };
+    if (memcmp(p, k_orig, sizeof(k_orig)) != 0) {
+        fprintf(stderr, "[gfx-patch] skip FarDetail rva=0x%x (sig mismatch)\n", rva);
+        return;
+    }
+    static const uint8_t k_50m[31] = {
+        0xc7,0x87,0xec,0x03,0x00,0x00,0x00,0x00,0x80,0x3f,  /* [rdi+0x3ec] = 1.0f */
+        0xc6,0x87,0xf1,0x03,0x00,0x00,0x01,                 /* [rdi+0x3f1] = 1 (ForceOverrideDrawDist) */
+        0xc7,0x87,0xf4,0x03,0x00,0x00,0x00,0x00,0x48,0x42,  /* [rdi+0x3f4] = 50.0f */
+        0x90,0x90,0x90,0x90
+    };
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+    size_t len = (((uintptr_t)p + 31) - page + (size_t)pgsz - 1) & ~((size_t)pgsz - 1);
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[gfx-patch] mprotect rw failed for FarDetail\n");
+        return;
+    }
+    memcpy(p, k_50m, sizeof(k_50m));
+    mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    fprintf(stderr, "[gfx-patch] FAR DETAIL OFF (50m draw-dist override) rva=0x%x\n", rva);
+}
+
 static int g_jit_ready;
 
 int w64_jit_setup(const char *userdir)
@@ -442,6 +494,7 @@ int w64_jit_setup(const char *userdir)
      * w64_jit_init so AOT precompiles the bypassed patched functions cleanly. */
     w64_jit_prepare_hash((const uint8_t *)(uintptr_t)g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_gfx_callbacks(g_mods[0].base, (size_t)g_mods[0].size);
+    sekiro_patch_far_detail(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_grass(g_mods[0].base, (size_t)g_mods[0].size);
     sekiro_patch_cloth(g_mods[0].base, (size_t)g_mods[0].size);
     w64_jit_set_eh_hook((void *)(uintptr_t)w64_jit_eh_call);

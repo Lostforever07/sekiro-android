@@ -635,7 +635,7 @@ extern "C" fn se_hle_memset(c: *mut SeCpu) -> i32 {
 // Captures GXScene* directly from RCX on Sekiro's own get_ssr1 (0x142680) and
 // get_sun_shd (0x1426e0) leaf getters and clears all user-disabled non-water
 // GXScene 1-byte switches in RAM (+0x10FE2..+0x10FFA), surviving area loads
-// and death screens. Water (+0x10FF2, +0x10FF3, +0x10FF7) is strictly untouched.
+// and death screens (including optional Water ripples/physics when toggled OFF).
 static SEKIRO_GX_MASK: OnceLock<u32> = OnceLock::new();
 static SEKIRO_GX_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -663,6 +663,7 @@ fn sekiro_gx_off_mask() -> u32 {
                     if cv[12] == 0 { m |= 1 << 6; } // Light Scatter (+0x10FEF)
                     if cv[9]  == 0 { m |= 1 << 7; } // SSR (+0x10FF0) + Env Refl (+0x10FF9) + Wet (+0x10FFA)
                     if cv[11] == 0 { m |= 1 << 8; } // Skin Shading (+0x10FF1) + Wet (+0x10FFA)
+                    if cv[10] == 0 { m |= 1 << 9; } // Water Ripples (+0x10FF2, +0x10FF3) + Water Physics (+0x10FF7)
                     return m;
                 }
             }
@@ -683,6 +684,7 @@ fn sekiro_gx_off_mask() -> u32 {
         if eq1("W64_GFX_VOL_OFF")    { m |= 1 << 6; } // Light Scatter (+0x10FEF)
         if eq1("W64_GFX_SSR_OFF")    { m |= 1 << 7; } // SSR (+0x10FF0) + Env Refl (+0x10FF9) + Wet (+0x10FFA)
         if eq1("W64_GFX_SHADE_LOW")  { m |= 1 << 8; } // Skin Shading (+0x10FF1) + Wet (+0x10FFA)
+        if eq1("W64_GFX_WATER_LOW")  { m |= 1 << 9; } // Water Ripples (+0x10FF2, +0x10FF3) + Water Physics (+0x10FF7)
         m
     })
 }
@@ -711,13 +713,14 @@ unsafe fn sekiro_gx_apply_scene_flags(scene: u64) {
     if (m & (1 << 6)) != 0 { clr(0x10fef); }
     if (m & (1 << 7)) != 0 { clr(0x10ff0); clr(0x10ff9); clr(0x10ffa); }
     if (m & (1 << 8)) != 0 { clr(0x10ff1); clr(0x10ffa); }
+    if (m & (1 << 9)) != 0 { clr(0x10ff2); clr(0x10ff3); clr(0x10ff7); }
     if !SEKIRO_GX_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[sekiro] gx-scene-off active scene=0x{:x} mask=0x{:x} (ao={} mb={} aa={} shd={} lgt={} lens={} vol={} ssr={} sss={})",
+            "[sekiro] gx-scene-off active scene=0x{:x} mask=0x{:x} (ao={} mb={} aa={} shd={} lgt={} lens={} vol={} ssr={} sss={} wat={})",
             scene, m,
             (m >> 0) & 1, (m >> 1) & 1, (m >> 2) & 1,
             (m >> 3) & 1, (m >> 4) & 1, (m >> 5) & 1,
-            (m >> 6) & 1, (m >> 7) & 1, (m >> 8) & 1,
+            (m >> 6) & 1, (m >> 7) & 1, (m >> 8) & 1, (m >> 9) & 1,
         );
     }
 }
@@ -816,6 +819,37 @@ pub unsafe extern "C" fn w64_jit_init(
     eng.cache_loaded_count.store(loaded as u64, Ordering::Relaxed);
     *eng.cache.write().unwrap() = dc;
     if image_base == 0x140000000 {
+        // Perf #49: Evict dynamic [gfx-patch] functions from the loaded disk cache so
+        // precompile_all_and_lock() always recompiles them (<5ms) from this launch's
+        // live patched .text (fixes stale cache when toggling Far Detail / Grass / Cloth / etc.).
+        const PATCHABLE_RVAS: &[u64] = &[
+            0x1aa91c,
+            0x205bf0, 0x274670, 0x27fb00, 0x37abd0, 0x37ae40,
+            0xf7d920, 0xf7d950, 0xf7d9b0, 0xf7d9f0, 0xf7da00,
+            0xf7da50, 0xf7da60, 0xf7da80, 0xf7dae0, 0xf80720, 0xf807b0,
+            0xf8c5a0, 0xfa8160, 0xfabe00, 0xfb1a80,
+            0x1046d10,
+        ];
+        let mut evicted = 0usize;
+        for &rva in PATCHABLE_RVAS {
+            let va = image_base + rva;
+            if eng.nt_table.invalidate(va) { evicted += 1; }
+            for &(lo, hi) in &pe.logical {
+                if lo <= va && va < hi {
+                    if eng.nt_table.invalidate(lo) { evicted += 1; }
+                    break;
+                }
+            }
+            for &(lo, hi) in &pe.pdata {
+                if lo <= va && va < hi {
+                    if eng.nt_table.invalidate(lo) { evicted += 1; }
+                    break;
+                }
+            }
+        }
+        if evicted > 0 {
+            eprintln!("[aot] evicted {} dynamic gfx-patch functions for fresh compile", evicted);
+        }
         let off_memcpy = 0x237a230usize;
         if off_memcpy + 8 <= image_size
             && &pe_slice[off_memcpy..off_memcpy + 8] == &[0x4c, 0x8b, 0xd9, 0x4c, 0x8b, 0xd2, 0x49, 0x83]
