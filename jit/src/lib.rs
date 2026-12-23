@@ -642,6 +642,31 @@ static SEKIRO_GX_LOGGED: AtomicBool = AtomicBool::new(false);
 #[inline]
 fn sekiro_gx_off_mask() -> u32 {
     *SEKIRO_GX_MASK.get_or_init(|| {
+        // When Custom graphics preset is active, drive RAM switches directly from
+        // the 13 Custom graphics sliders (W64_CUSTOM_GFX: 0 = true OFF, 1..3 = ON).
+        // cv[10] (Water) is strictly ignored so Water ripples/physics are never touched.
+        let preset = std::env::var("W64_GFX_PRESET").unwrap_or_default();
+        if preset == "custom" {
+            if let Ok(cgfx) = std::env::var("W64_CUSTOM_GFX") {
+                let cv: Vec<i32> = cgfx
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<i32>().ok())
+                    .collect();
+                if cv.len() == 13 {
+                    let mut m = 0u32;
+                    if cv[2]  == 0 { m |= 1 << 0; } // SSAO (+0x10FE2) + AO Fields (+0x10FF8)
+                    if cv[4]  == 0 { m |= 1 << 1; } // Motion Blur (+0x10FE3)
+                    if cv[1]  == 0 { m |= 1 << 2; } // Anti-Aliasing (+0x10FE4)
+                    if cv[5]  == 0 { m |= 1 << 3; } // Sun/Static/Above/Light Shadows (+0x10FE6..8, +0x10FEA)
+                    if cv[6]  == 0 { m |= 1 << 4; } // Dynamic Lights (+0x10FE9) + Light Shadows (+0x10FEA)
+                    if cv[3]  == 0 { m |= 1 << 5; } // Lens Effects (+0x10FEC, +0x10FED)
+                    if cv[12] == 0 { m |= 1 << 6; } // Light Scatter (+0x10FEF)
+                    if cv[9]  == 0 { m |= 1 << 7; } // SSR (+0x10FF0) + Env Refl (+0x10FF9) + Wet (+0x10FFA)
+                    if cv[11] == 0 { m |= 1 << 8; } // Skin Shading (+0x10FF1) + Wet (+0x10FFA)
+                    return m;
+                }
+            }
+        }
         let eq1 = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
         let eq0 = |k: &str| std::env::var(k).map(|v| v == "0").unwrap_or(false);
         let aa_off = std::env::var("W64_AA_MODE")

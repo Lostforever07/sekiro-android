@@ -1096,7 +1096,18 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
               if (!shd_checked) {
                   shd_checked = 1;
                   const char* e_shd = getenv("W64_GFX_SHADOW_LOW");
-                  if (e_shd && e_shd[0] == '1' && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+                  int want_shd_off = (e_shd && e_shd[0] == '1') ? 1 : 0;
+                  const char* e_pre = getenv("W64_GFX_PRESET");
+                  const char* e_cg = getenv("W64_CUSTOM_GFX");
+                  if (e_pre && strcmp(e_pre, "custom") == 0 && e_cg && *e_cg) {
+                      int cv[13] = {1,1,0,0,0,1,1,1,1,1,1,1,0};
+                      if (sscanf(e_cg, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                                 &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
+                                 &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) == 13) {
+                          want_shd_off = (cv[5] == 0) ? 1 : 0;
+                      }
+                  }
+                  if (want_shd_off && w64_image_base && w64_image_size >= 0x42d2000ULL) {
                       const uint8_t* base = reinterpret_cast<const uint8_t*>(w64_image_base);
                       if (base[0] == 'M' && base[1] == 'Z') {
                           uint32_t pe = 0;
