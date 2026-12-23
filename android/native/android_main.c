@@ -976,8 +976,6 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 
     int sottr_conf_written = 0;
     if (!getenv("DXVK_CONFIG_FILE")) {
-        const char *fe0 = getenv("W64_FPS_CAP");
-        int fcap0 = (fe0 && atoi(fe0) == 30) ? 30 : 60;
         long pages0 = sysconf(_SC_PHYS_PAGES), ps0 = sysconf(_SC_PAGESIZE);
         uint64_t ram0 = (pages0 > 0 && ps0 > 0) ? (uint64_t)pages0 * (uint64_t)ps0 : (8ull << 30);
         int low_ram0 = (ram0 <= (9ull << 30));
@@ -1024,9 +1022,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.disableMsaa = True\n"
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
-                "dxgi.maxFrameLatency = %d\n"
-                "dxvk.numCompilerThreads = 1\n",
-                (fcap0 <= 30 && perf_on("W64_PERF_LATENCY")) ? 1 : 2);
+                "dxgi.maxFrameLatency = 2\n"
+                "dxvk.numCompilerThreads = 2\n");
             if (opt_gfx) {
                 fprintf(cf,
                     "d3d11.cachedDynamicResources = a\n"

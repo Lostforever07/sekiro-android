@@ -17,8 +17,9 @@ use crate::cache::{DiskCache, FAIL_COMPILE, FAIL_DECODE, FAIL_PANIC, FAIL_RELOC,
 use crate::cpu::*;
 use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 struct JitEngine {
     images: RwLock<Vec<MappedPe>>,
@@ -35,6 +36,10 @@ struct JitEngine {
     aot_total: AtomicU64,
     /// Sparse per-target failure diagnostics (first 50 detailed).
     fail_logged: AtomicUsize,
+    /// Perf #45: direct-call literal slots waiting for startup AOT link pass.
+    pending_direct_calls: Mutex<Vec<(usize, u32)>>,
+    /// Perf #45: cached 32-byte fallback stubs for EH or uncompiled direct targets.
+    direct_stubs: Mutex<HashMap<u64, u64>>,
 }
 
 enum CompileOutcome {
@@ -66,7 +71,87 @@ impl JitEngine {
             aot_done: AtomicU64::new(0),
             aot_total: AtomicU64::new(0),
             fail_logged: AtomicUsize::new(0),
+            pending_direct_calls: Mutex::new(Vec::new()),
+            direct_stubs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_direct_target(&self, target_va: u64) -> Result<(u64, bool), String> {
+        if let Some((func, false)) = self.nt_table.get_tagged(target_va) {
+            return Ok((func as usize as u64, true));
+        }
+        let mut stubs = self.direct_stubs.lock().unwrap();
+        if let Some(&addr) = stubs.get(&target_va) {
+            return Ok((addr, false));
+        }
+        #[cfg(target_arch = "aarch64")]
+        let stub_bytes: [u8; 32] = {
+            let mut b = [0u8; 32];
+            // Offset 0:  LDR x1, [pc, #16]   (0x58000081)
+            // Offset 4:  LDR x16, [pc, #20]  (0x580000B0)
+            // Offset 8:  BR  x16             (0xD61F0200)
+            // Offset 12: NOP                 (0xD503201F)
+            // Offset 16: target_va
+            // Offset 24: se_jit_call_nt_direct_pushed
+            b[0..4].copy_from_slice(&0x5800_0081u32.to_le_bytes());
+            b[4..8].copy_from_slice(&0x5800_00B0u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+            b[12..16].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+            b[16..24].copy_from_slice(&target_va.to_le_bytes());
+            let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
+            b[24..32].copy_from_slice(&helper.to_le_bytes());
+            b
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let stub_bytes: [u8; 32] = {
+            // x86-64 host test fallback stub:
+            //   48 be <target_va>  (movabs rsi, target_va)
+            //   48 b8 <helper>     (movabs rax, se_jit_call_nt_direct_pushed)
+            //   ff e0              (jmp rax)
+            let mut b = [0x90u8; 32];
+            b[0] = 0x48; b[1] = 0xbe;
+            b[2..10].copy_from_slice(&target_va.to_le_bytes());
+            b[10] = 0x48; b[11] = 0xb8;
+            let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
+            b[12..20].copy_from_slice(&helper.to_le_bytes());
+            b[20] = 0xff; b[21] = 0xe0;
+            b
+        };
+        let ptr = self.arena.emit_live(&stub_bytes)?;
+        let addr = ptr as usize as u64;
+        stubs.insert(target_va, addr);
+        Ok((addr, false))
+    }
+
+    fn link_direct_calls(&self) {
+        let pending = {
+            let mut g = self.pending_direct_calls.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut patches: Vec<(usize, u64)> = Vec::with_capacity(pending.len());
+        let mut linked = 0usize;
+        let mut stubbed = 0usize;
+        for (slot_addr, rva) in pending {
+            let target_va = 0x14000_0000u64 + rva as u64;
+            match self.resolve_direct_target(target_va) {
+                Ok((dst, is_direct)) => {
+                    patches.push((slot_addr, dst));
+                    if is_direct { linked += 1; } else { stubbed += 1; }
+                }
+                Err(e) => {
+                    self.log_fail("direct_link_err", target_va, &e);
+                }
+            }
+        }
+        if let Err(e) = self.arena.patch_u64_batch(&patches) {
+            eprintln!("[aot] direct-link patch_u64_batch failed: {e}");
+            return;
+        }
+        let unique_stubs = self.direct_stubs.lock().unwrap().len();
+        eprintln!("[aot] direct-link linked={linked} stubs={stubbed} unique_stubs={unique_stubs}");
     }
 
     #[inline(always)]
@@ -178,6 +263,7 @@ impl JitEngine {
         let cached = self.cache_loaded_count.load(Ordering::Relaxed);
         eprintln!("[aot] aot=on-device-v3 aot-harvest-v2 aot-compile-v3 precompile start targets={total} cache_loaded={cached} cache=v{} (logical+CHAININFO+entry/runtime-entry+exports/TLS+direct-closure+jump-tables+blind-RVA-runs+EH/FH3/FH4/SEH+setjmp-resume+leaves/padding+vtable/RTTI/data/TLS-ptrs+reloc+loadcfg/CFG/longjmp+CRT-arrays-via-ptrs+exec-sections+mid-function; AOT-only aot-only=1, no env toggle, no compile-on-miss, no JIT during gameplay)", cache::CACHE_VERSION);
         let st = self.compile_targets(&targets);
+        self.link_direct_calls();
         self.aot_locked.store(true, Ordering::Release);
         eprintln!("[aot] precompile done ok={} fail={} panics={} neg_skipped={} total={total} locked=1 (aot-compile-v3 per-target isolation)", st.ok, st.fail, st.panics, st.neg_skipped);
         let (caps, tso, lrcpc, ldapr) = lower::cpu_perf_v2_stats();
@@ -253,19 +339,20 @@ impl JitEngine {
         if compiled.bytes.is_empty()
             || compiled.bytes.len() > 4 * 1024 * 1024
             || compiled.relocs.len() > 65536
+            || compiled.direct_calls.len() > 65536
         {
             self.log_fail("reloc_err", target, "record size limits");
             self.record_failed(cacheable, target, FAIL_RELOC);
             return CompileOutcome::Fail;
         }
         let mut patched = compiled.bytes.clone();
-        if let Err(e) = lower::patch_relocs(&mut patched, &compiled.relocs) {
+        if let Err(e) = lower::patch_relocs_ex(&mut patched, &compiled.relocs, &compiled.direct_calls) {
             self.log_fail("reloc_err", target, &e);
             self.record_failed(cacheable, target, FAIL_RELOC);
             return CompileOutcome::Fail;
         }
 
-        // Persist unpatched template bytes + relocs. Only the main
+        // Persist unpatched template bytes + relocs + direct_calls. Only the main
         // image: the cache file is keyed by its hash+size, so a guest
         // DLL record there could go stale when only the DLL changes.
         if cacheable { if let Ok(cache_guard) = self.cache.read() {
@@ -274,6 +361,27 @@ impl JitEngine {
                 dc.append(target, flags, &compiled);
             }
         } }
+
+        // If AOT is already locked (runtime miss or post-init DLL), patch direct_calls
+        // into `patched` in RAM before emit_live so no live page ever toggles RW.
+        let locked_now = self.aot_locked.load(Ordering::Acquire);
+        if locked_now && !compiled.direct_calls.is_empty() {
+            for &(off, rva) in &compiled.direct_calls {
+                let pos = off as usize;
+                if pos + 8 > patched.len() {
+                    self.log_fail("reloc_err", target, "direct_call offset out of range");
+                    return CompileOutcome::Fail;
+                }
+                let tva = 0x14000_0000u64 + rva as u64;
+                match self.resolve_direct_target(tva) {
+                    Ok((dst, _)) => patched[pos..pos + 8].copy_from_slice(&dst.to_le_bytes()),
+                    Err(e) => {
+                        self.log_fail("direct_link_err", tva, &e);
+                        return CompileOutcome::Fail;
+                    }
+                }
+            }
+        }
 
         // Concurrent-safe W^X emit: never toggles PROT_EXEC off any page with live code.
         // Arena failure is transient/infrastructure: not negative-cached.
@@ -284,6 +392,14 @@ impl JitEngine {
                 return CompileOutcome::Fail;
             }
         };
+
+        if !locked_now && !compiled.direct_calls.is_empty() {
+            let base = ptr as usize;
+            let mut g = self.pending_direct_calls.lock().unwrap();
+            for &(off, rva) in &compiled.direct_calls {
+                g.push((base + off as usize, rva));
+            }
+        }
 
         let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
         self.nt_table.insert_tagged(target, func, has_eh);
@@ -445,13 +561,16 @@ pub unsafe extern "C" fn w64_jit_init(
     } else {
         ""
     };
-    let (dc, loaded) = DiskCache::open_and_load(
+    let (dc, loaded, pending_dc) = DiskCache::open_and_load(
         cache_dir_str,
         &pe_sha16,
         image_size as u64,
         &eng.arena,
         &eng.nt_table,
     );
+    if !pending_dc.is_empty() {
+        eng.pending_direct_calls.lock().unwrap().extend(pending_dc);
+    }
     eng.cache_loaded_count.store(loaded as u64, Ordering::Relaxed);
     *eng.cache.write().unwrap() = dc;
     if image_base == 0x140000000 {

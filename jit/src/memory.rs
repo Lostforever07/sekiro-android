@@ -499,14 +499,26 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     SE_OK
 }
 
-/// Ultra-fast direct NT CALL helper for constant guest-code targets.
-#[no_mangle]
+/// Finish helper for direct-linked NT calls on tail-call / non-OK / unwind paths.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_finish_nt_call_fast(c: *mut SeCpu, rc: u64, resume: u64) -> i32 {
     (*c).call_depth += 1;
     nt_finish_call(c, rc as i32, resume)
 }
 
+/// Fallback target for direct-linked CALL stubs (EH / uncompiled targets) where caller
+/// already pushed `resume` onto guest RSP.
+#[no_mangle]
+pub unsafe extern "C" fn se_jit_call_nt_direct_pushed(c: *mut SeCpu, target: u64) -> i32 {
+    let cpu = &mut *c;
+    if cpu.error != SE_OK {
+        return cpu.error;
+    }
+    nt_dispatch_one(c, target, 0, cpu.r[4])
+}
+
+/// Ultra-fast direct NT CALL helper for constant guest-code targets.
+#[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
     let cpu = &mut *c;
     if cpu.error != SE_OK {

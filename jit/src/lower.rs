@@ -162,7 +162,7 @@ fn compute_function_usage(
             _ => {}
         }
         match m {
-            Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushfq | Mnemonic::Popfq | Mnemonic::Ret => {
+            Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushfq | Mnemonic::Popfq | Mnemonic::Ret | Mnemonic::Call => {
                 used_gprs |= 1 << 4;
                 written_gprs |= 1 << 4;
             }
@@ -615,6 +615,7 @@ fn compute_live_flags(
 pub struct CompiledCode {
     pub bytes: Vec<u8>,
     pub relocs: Vec<(u32, u16)>,
+    pub direct_calls: Vec<(u32, u32)>,
 }
 
 /// cpu-perf-v2: FEAT_LRCPC (RCpc acquire) present? Linux arm64
@@ -678,13 +679,15 @@ pub fn cpu_perf_v2_stats() -> (u32, u32, bool, u64) {
 /// residual risk, which is why the count is logged and SE64_LRCPC=0
 /// exists. Disk cache bytes stay LDAR (this runs only on the in-memory
 /// copy in `patch_relocs`), so no cache-version bump or recompile.
-pub fn rewrite_ldar_to_ldapr(bytes: &mut [u8], relocs: &[(u32, u16)]) -> u64 {
+pub fn rewrite_ldar_to_ldapr(bytes: &mut [u8], relocs: &[(u32, u16)], direct_calls: &[(u32, u32)]) -> u64 {
     const MASK: u32 = 0x3FFF_FC00; // bits 29:10
     const LDAR: u32 = 0x08DF_FC00;
     const LDAPR: u32 = 0x38BF_C000;
     // Sorted reloc offsets + one cursor: this scans every cached word at
     // load, so it must stay linear even in large many-reloc functions.
-    let mut slots: Vec<usize> = relocs.iter().map(|&(r, _)| r as usize).collect();
+    let mut slots: Vec<usize> = Vec::with_capacity(relocs.len() + direct_calls.len());
+    slots.extend(relocs.iter().map(|&(r, _)| r as usize));
+    slots.extend(direct_calls.iter().map(|&(r, _)| r as usize));
     slots.sort_unstable();
     let mut si = 0usize;
     let mut n = 0u64;
@@ -711,9 +714,14 @@ pub fn rewrite_ldar_to_ldapr(bytes: &mut [u8], relocs: &[(u32, u16)]) -> u64 {
 
 /// Patch all 8-byte helper slots in `bytes` with current-process helper addresses.
 pub fn patch_relocs(bytes: &mut [u8], relocs: &[(u32, u16)]) -> Result<(), String> {
+    patch_relocs_ex(bytes, relocs, &[])
+}
+
+/// Patch all 8-byte helper slots in `bytes`, excluding both helper and direct-call slots from LDAPR rewrite.
+pub fn patch_relocs_ex(bytes: &mut [u8], relocs: &[(u32, u16)], direct_calls: &[(u32, u32)]) -> Result<(), String> {
     #[cfg(target_arch = "aarch64")]
     if host_has_lrcpc() {
-        let n = rewrite_ldar_to_ldapr(bytes, relocs);
+        let n = rewrite_ldar_to_ldapr(bytes, relocs, direct_calls);
         if n != 0 {
             LDAPR_PATCHED.fetch_add(n, Ordering::Relaxed);
         }
@@ -1037,6 +1045,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cur_live_flags: u32,
     pub(crate) usage: FunctionUsage,
     pub(crate) helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
+    pub(crate) direct_gvs: HashMap<u32, GlobalValue>,
     // Cached Cranelift SigRefs for helper calls
     pub(crate) sig_load_u64: cranelift_codegen::ir::SigRef,
     pub(crate) sig_store_u64: cranelift_codegen::ir::SigRef,
@@ -1068,6 +1077,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 tls: false,
             });
             self.helper_gvs[idx] = Some(gv);
+            gv
+        };
+        self.b.ins().symbol_value(types::I64, gv)
+    }
+
+    pub(crate) fn direct_target_ptr(&mut self, target_va: u64) -> Value {
+        let rva = (target_va - 0x14000_0000) as u32;
+        let gv = if let Some(&existing) = self.direct_gvs.get(&rva) {
+            existing
+        } else {
+            let uref = self.b.func.declare_imported_user_function(UserExternalName::new(1, rva));
+            let gv = self.b.func.create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::user(uref),
+                offset: 0i64.into(),
+                colocated: false,
+                tls: false,
+            });
+            self.direct_gvs.insert(rva, gv);
             gv
         };
         self.b.ins().symbol_value(types::I64, gv)
@@ -1804,6 +1831,53 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
         let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
+        self.load_state_from_cpu_ex(reload_flags);
+    }
+
+    /// Perf #45: AOT direct-linked call for main-image constant targets.
+    /// Pushes resume onto guest RSP in caller and calls callee(cpu) directly via load-time patched slot,
+    /// eliminating se_jit_call_nt_direct frame + TLS L1_CACHE lookup + invoke_jit overhead on fast path.
+    pub(crate) fn emit_call_direct_linked(&mut self, target_va: u64, resume_pc: u64) {
+        let rsp = self.b.use_var(self.regs[4]);
+        let new_rsp = self.b.ins().iadd_imm(rsp, -8);
+        self.b.def_var(self.regs[4], new_rsp);
+        let res = self.b.ins().iconst(types::I64, resume_pc as i64);
+        self.b.ins().store(mf_trusted(), res, new_rsp, 0);
+        self.flush_blk_tso_store();
+        self.flush_state_for_call_or_ret();
+
+        let fn_addr = self.direct_target_ptr(target_va);
+        let call = self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
+        let rc = self.b.inst_results(call)[0];
+
+        let ok_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let err_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        self.b.set_cold_block(err_blk);
+
+        let rip = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 128);
+        let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
+        let rip_ok = self.b.ins().icmp(IntCC::Equal, rip, res);
+        let fast_ok = self.b.ins().band(rc_ok, rip_ok);
+        self.b.ins().brif(fast_ok, ok_blk, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(slow_blk);
+        let fin_addr = self.helper_ptr(HelperId::FinishNtCallFast);
+        let rc64 = self.b.ins().sextend(types::I64, rc);
+        let fcall = self.b.ins().call_indirect(self.sig_call_guest, fin_addr, &[self.cpu, rc64, res]);
+        let frc = self.b.inst_results(fcall)[0];
+        let f_ok = self.b.ins().icmp_imm(IntCC::Equal, frc, SE_OK as i64);
+        self.b.ins().brif(f_ok, ok_blk, &[], err_blk, &[]);
+        self.b.seal_block(slow_blk);
+
+        self.b.switch_to_block(err_blk);
+        self.b.ins().return_(&[frc]);
+        self.b.seal_block(err_blk);
+
+        self.b.switch_to_block(ok_blk);
+        self.b.seal_block(ok_blk);
+        let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
         self.load_state_from_cpu_ex(reload_flags);
     }
 
@@ -2990,8 +3064,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Call => {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
-                    let tv = self.b.ins().iconst(types::I64, t as i64);
-                    self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
+                    if self.identity_mem && (0x14000_0000..0x18000_0000).contains(&t) {
+                        self.emit_call_direct_linked(t, next_pc);
+                    } else {
+                        let tv = self.b.ins().iconst(types::I64, t as i64);
+                        self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
+                    }
                 } else {
                     let tv = self.read_op(ins, 0, 8);
                     self.emit_call_ex(tv, next_pc, false);
@@ -3971,6 +4049,7 @@ pub fn compile_function_for_isa_with_tso(
             cur_live_flags: ALL_ARITH_FLAGS,
             usage,
             helper_gvs: [None; HELPER_COUNT],
+            direct_gvs: HashMap::new(),
             sig_load_u64,
             sig_store_u64,
             sig_call_guest,
@@ -4088,12 +4167,18 @@ pub fn compile_function_for_isa_with_tso(
         (compiled.code_buffer().to_vec(), raw_relocs)
     };
 
-    let relocs: Vec<(u32, u16)> = raw_relocs
-        .into_iter()
-        .map(|(off, uref)| (off, ctx.func.params.user_named_funcs()[uref].index as u16))
-        .collect();
+    let mut relocs: Vec<(u32, u16)> = Vec::new();
+    let mut direct_calls: Vec<(u32, u32)> = Vec::new();
+    for (off, uref) in raw_relocs {
+        let uname = &ctx.func.params.user_named_funcs()[uref];
+        if uname.namespace == 1 {
+            direct_calls.push((off, uname.index));
+        } else {
+            relocs.push((off, uname.index as u16));
+        }
+    }
 
-    Ok(CompiledCode { bytes, relocs })
+    Ok(CompiledCode { bytes, relocs, direct_calls })
 }
 
 #[cfg(test)]

@@ -376,6 +376,54 @@ impl WxArena {
         slab.used = start_off + need;
         Ok(dst)
     }
+
+    /// Batch-patch 8-byte literal slots across slabs before guest code executes.
+    /// Switches each affected slab RW -> write -> RX once with icache flush.
+    pub fn patch_u64_batch(&self, patches: &[(usize, u64)]) -> Result<(), String> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        let slabs = self.slabs.lock().unwrap();
+        let mut per_slab: Vec<Vec<(usize, u64)>> = vec![Vec::new(); slabs.len()];
+        for &(addr, val) in patches {
+            let mut found = false;
+            for (si, slab) in slabs.iter().enumerate() {
+                let base = slab.base as usize;
+                let end = base + slab.used;
+                if addr >= base && addr + 8 <= end {
+                    per_slab[si].push((addr, val));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(format!("patch_u64_batch addr 0x{addr:x} outside slabs"));
+            }
+        }
+        for (si, list) in per_slab.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let slab = &slabs[si];
+            let prot_len = (slab.used + self.page_size - 1) & !(self.page_size - 1);
+            if prot_len == 0 {
+                continue;
+            }
+            if unsafe { libc::mprotect(slab.base as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                return Err("patch_u64_batch mprotect RW failed".into());
+            }
+            for &(addr, val) in list {
+                unsafe {
+                    ptr::write_unaligned(addr as *mut u64, val);
+                }
+            }
+            if unsafe { libc::mprotect(slab.base as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+                return Err("patch_u64_batch mprotect RX failed".into());
+            }
+            clear_icache(slab.base, slab.used);
+        }
+        Ok(())
+    }
 }
 
 #[inline]

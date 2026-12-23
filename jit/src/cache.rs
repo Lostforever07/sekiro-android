@@ -7,7 +7,7 @@
 
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::SeNtFn64;
-use crate::lower::{arm_tso_mode, host_arm64_caps, patch_relocs, CompiledCode};
+use crate::lower::{arm_tso_mode, host_arm64_caps, patch_relocs_ex, CompiledCode};
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -21,7 +21,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 15;
+pub const CACHE_VERSION: u32 = 16;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -128,12 +128,13 @@ impl AotBundleWriter {
     }
 
     pub fn write_record(&mut self, va: u64, flags: u32, compiled: &CompiledCode) -> std::io::Result<()> {
-        let mut rh = [0u8; 24];
+        let mut rh = [0u8; 28];
         rh[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
         rh[4..12].copy_from_slice(&va.to_le_bytes());
         rh[12..16].copy_from_slice(&flags.to_le_bytes());
         rh[16..20].copy_from_slice(&(compiled.bytes.len() as u32).to_le_bytes());
         rh[20..24].copy_from_slice(&(compiled.relocs.len() as u32).to_le_bytes());
+        rh[24..28].copy_from_slice(&(compiled.direct_calls.len() as u32).to_le_bytes());
         self.writer.write_all(&rh)?;
         for &(off, id) in &compiled.relocs {
             let mut rb = [0u8; 8];
@@ -141,8 +142,17 @@ impl AotBundleWriter {
             rb[4..6].copy_from_slice(&id.to_le_bytes());
             self.writer.write_all(&rb)?;
         }
+        for &(off, rva) in &compiled.direct_calls {
+            let mut db = [0u8; 8];
+            db[0..4].copy_from_slice(&off.to_le_bytes());
+            db[4..8].copy_from_slice(&rva.to_le_bytes());
+            self.writer.write_all(&db)?;
+        }
         self.writer.write_all(&compiled.bytes)?;
-        self.total_bytes += 24 + (compiled.relocs.len() as u64) * 8 + (compiled.bytes.len() as u64);
+        self.total_bytes += 28
+            + (compiled.relocs.len() as u64) * 8
+            + (compiled.direct_calls.len() as u64) * 8
+            + (compiled.bytes.len() as u64);
         self.record_count += 1;
         Ok(())
     }
@@ -174,10 +184,11 @@ fn load_cache_file(
     pe_size: u64,
     arena: &WxArena,
     nt_table: &CodeTable,
-) -> (bool, usize, u64) {
+) -> (bool, usize, u64, Vec<(usize, u32)>) {
     let mut loaded = 0usize;
     let mut valid_len = 0u64;
     let mut header_ok = false;
+    let mut all_direct_calls: Vec<(usize, u32)> = Vec::new();
 
     if let Ok(mut f) = File::open(path) {
         let mut hdr = [0u8; 24];
@@ -189,15 +200,16 @@ fn load_cache_file(
         {
             header_ok = true;
             valid_len = 24;
-            let mut rec_hdr = [0u8; 24];
+            let mut rec_hdr = [0u8; 28];
             // Batch-emit in ~16 MiB chunks to bound peak RAM while keeping mprotect count minimal.
-            let mut pending_meta: Vec<(u64, u32)> = Vec::new();
+            let mut pending_meta: Vec<(u64, u32, Vec<(u32, u32)>)> = Vec::new();
             let mut pending_code: Vec<Vec<u8>> = Vec::new();
             let mut pending_bytes = 0usize;
-            let flush_batch = |meta: &mut Vec<(u64, u32)>,
+            let flush_batch = |meta: &mut Vec<(u64, u32, Vec<(u32, u32)>)>,
                                code: &mut Vec<Vec<u8>>,
                                bytes: &mut usize,
-                               loaded: &mut usize| -> bool {
+                               loaded: &mut usize,
+                               all_dc: &mut Vec<(usize, u32)>| -> bool {
                 if code.is_empty() {
                     return true;
                 }
@@ -205,10 +217,14 @@ fn load_cache_file(
                 let Ok(ptrs) = arena.emit_batch(&slices) else {
                     return false;
                 };
-                for ((va, flags), ptr) in meta.drain(..).zip(ptrs.into_iter()) {
+                for ((va, flags, dcs), ptr) in meta.drain(..).zip(ptrs.into_iter()) {
                     let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
                     let has_eh = (flags & FLAG_EH) != 0;
                     nt_table.insert_tagged(va, func, has_eh);
+                    let base = ptr as usize;
+                    for (off, rva) in dcs {
+                        all_dc.push((base + off as usize, rva));
+                    }
                     *loaded += 1;
                 }
                 code.clear();
@@ -224,11 +240,16 @@ fn load_cache_file(
                 let flags = u32::from_le_bytes(rec_hdr[12..16].try_into().unwrap());
                 let code_len = u32::from_le_bytes(rec_hdr[16..20].try_into().unwrap()) as usize;
                 let reloc_count = u32::from_le_bytes(rec_hdr[20..24].try_into().unwrap()) as usize;
-                if code_len == 0 || code_len > 4 * 1024 * 1024 || reloc_count > 65536 {
+                let dc_count = u32::from_le_bytes(rec_hdr[24..28].try_into().unwrap()) as usize;
+                if code_len == 0 || code_len > 4 * 1024 * 1024 || reloc_count > 65536 || dc_count > 65536 {
                     break;
                 }
                 let mut rel_buf = vec![0u8; reloc_count * 8];
                 if f.read_exact(&mut rel_buf).is_err() {
+                    break;
+                }
+                let mut dc_buf = vec![0u8; dc_count * 8];
+                if f.read_exact(&mut dc_buf).is_err() {
                     break;
                 }
                 let mut code_buf = vec![0u8; code_len];
@@ -241,7 +262,18 @@ fn load_cache_file(
                     let id = u16::from_le_bytes(rel_buf[i * 8 + 4..i * 8 + 6].try_into().unwrap());
                     relocs.push((off, id));
                 }
-                if patch_relocs(&mut code_buf, &relocs).is_err() {
+                let mut direct_calls = Vec::with_capacity(dc_count);
+                let mut dc_ok = true;
+                for i in 0..dc_count {
+                    let off = u32::from_le_bytes(dc_buf[i * 8..i * 8 + 4].try_into().unwrap());
+                    let rva = u32::from_le_bytes(dc_buf[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+                    if (off as usize) + 8 > code_len {
+                        dc_ok = false;
+                        break;
+                    }
+                    direct_calls.push((off, rva));
+                }
+                if !dc_ok || patch_relocs_ex(&mut code_buf, &relocs, &direct_calls).is_err() {
                     break;
                 }
                 let is_gfx_cb = matches!(
@@ -252,25 +284,25 @@ fn load_cache_file(
                         | 0x140205bf0 | 0x140274670 | 0x14027fb00 | 0x14037abd0 | 0x14037ae40
                         | 0x14237a000 | 0x14237a230
                 );
-                valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
+                valid_len += 28 + (reloc_count as u64) * 8 + (dc_count as u64) * 8 + (code_len as u64);
                 if is_gfx_cb {
                     continue;
                 }
                 pending_bytes += code_buf.len();
-                pending_meta.push((va, flags));
+                pending_meta.push((va, flags, direct_calls));
                 pending_code.push(code_buf);
                 if pending_bytes >= 16 * 1024 * 1024 {
-                    if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
-                        return (false, loaded, 0);
+                    if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded, &mut all_direct_calls) {
+                        return (false, loaded, 0, Vec::new());
                     }
                 }
             }
-            if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
-                return (false, loaded, 0);
+            if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded, &mut all_direct_calls) {
+                return (false, loaded, 0, Vec::new());
             }
         }
     }
-    (header_ok, loaded, valid_len)
+    (header_ok, loaded, valid_len, all_direct_calls)
 }
 
 pub struct DiskCache {
@@ -286,13 +318,13 @@ impl DiskCache {
         pe_size: u64,
         arena: &WxArena,
         nt_table: &CodeTable,
-    ) -> (Option<Self>, usize) {
+    ) -> (Option<Self>, usize, Vec<(usize, u32)>) {
         if cache_dir.is_empty() {
-            return (None, 0);
+            return (None, 0, Vec::new());
         }
         let dir = PathBuf::from(cache_dir);
         if fs::create_dir_all(&dir).is_err() {
-            return (None, 0);
+            return (None, 0, Vec::new());
         }
         let arch = if cfg!(target_arch = "aarch64") {
             "aarch64"
@@ -321,7 +353,7 @@ impl DiskCache {
         let stem = format!("sottrjit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-{pe_sha16}");
         let path = dir.join(format!("{stem}.bin"));
         let failed = Mutex::new(open_fail_cache(&dir.join(format!("{stem}-fail.bin")), pe_size));
-        let (header_ok, loaded, valid_len) = load_cache_file(&path, pe_size, arena, nt_table);
+        let (header_ok, loaded, valid_len, pending_dc) = load_cache_file(&path, pe_size, arena, nt_table);
 
         let writer = if header_ok {
             let mut f = OpenOptions::new().read(true).write(true).open(&path).ok();
@@ -357,6 +389,7 @@ impl DiskCache {
                 failed,
             }),
             loaded,
+            pending_dc,
         )
     }
 
@@ -367,16 +400,23 @@ impl DiskCache {
         let Some(ref mut f) = *guard else {
             return;
         };
-        let mut buf = Vec::with_capacity(24 + unpatched.relocs.len() * 8 + unpatched.bytes.len());
+        let mut buf = Vec::with_capacity(
+            28 + unpatched.relocs.len() * 8 + unpatched.direct_calls.len() * 8 + unpatched.bytes.len()
+        );
         buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
         buf.extend_from_slice(&va.to_le_bytes());
         buf.extend_from_slice(&flags.to_le_bytes());
         buf.extend_from_slice(&(unpatched.bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(&(unpatched.relocs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(unpatched.direct_calls.len() as u32).to_le_bytes());
         for &(off, id) in &unpatched.relocs {
             buf.extend_from_slice(&off.to_le_bytes());
             buf.extend_from_slice(&id.to_le_bytes());
             buf.extend_from_slice(&0u16.to_le_bytes());
+        }
+        for &(off, rva) in &unpatched.direct_calls {
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&rva.to_le_bytes());
         }
         buf.extend_from_slice(&unpatched.bytes);
         if f.write_all(&buf).is_err() {
@@ -431,7 +471,7 @@ mod tests {
         let tso = arm_tso_mode();
         let sha16 = "0123456789abcdef";
         let pe_size = 0x4000u64;
-        let dummy = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![] };
+        let dummy = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![], direct_calls: vec![] };
         // A seeded offline bundle and an old lazy cache must not load.
         let bundle = dir.join(format!("sottrjit-v{CACHE_VERSION}-{arch}-aot-c0-t{tso}-{sha16}.bin"));
         write_aot_bundle(&bundle, pe_size, &[(0x1_0000_1000, 0, dummy())]).unwrap();
@@ -439,14 +479,14 @@ mod tests {
         fs::write(&old, b"stale").unwrap();
         let arena = WxArena::new();
         let table = CodeTable::new();
-        let (dc, loaded) = DiskCache::open_and_load(dir.to_str().unwrap(), sha16, pe_size, &arena, &table);
+        let (dc, loaded, _) = DiskCache::open_and_load(dir.to_str().unwrap(), sha16, pe_size, &arena, &table);
         assert_eq!(loaded, 0);
         assert!(!old.exists(), "old-version cache cleaned");
         dc.as_ref().unwrap().append(0x1_0000_2000, FLAG_EH, &dummy());
         drop(dc);
         let arena2 = WxArena::new();
         let table2 = CodeTable::new();
-        let (_dc, loaded) = DiskCache::open_and_load(dir.to_str().unwrap(), sha16, pe_size, &arena2, &table2);
+        let (_dc, loaded, _) = DiskCache::open_and_load(dir.to_str().unwrap(), sha16, pe_size, &arena2, &table2);
         assert_eq!(loaded, 1);
         assert_eq!(table2.get_tagged(0x1_0000_2000).map(|(_, eh)| eh), Some(true));
         assert!(table2.get_tagged(0x1_0000_1000).is_none());
@@ -460,7 +500,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let arena = WxArena::new();
         let table = CodeTable::new();
-        let (dc, _) = DiskCache::open_and_load(dir.to_str().unwrap(), "0123456789abcdef", 0x4000, &arena, &table);
+        let (dc, _, _) = DiskCache::open_and_load(dir.to_str().unwrap(), "0123456789abcdef", 0x4000, &arena, &table);
         let dc = dc.unwrap();
         dc.record_failed(0x1_0000_1000, FAIL_PANIC);
         dc.record_failed(0x1_0000_2000, FAIL_DECODE);
@@ -473,7 +513,7 @@ mod tests {
         OpenOptions::new().append(true).open(&fail_path).unwrap().write_all(b"FAL").unwrap();
         let arena2 = WxArena::new();
         let table2 = CodeTable::new();
-        let (dc, _) = DiskCache::open_and_load(dir.to_str().unwrap(), "0123456789abcdef", 0x4000, &arena2, &table2);
+        let (dc, _, _) = DiskCache::open_and_load(dir.to_str().unwrap(), "0123456789abcdef", 0x4000, &arena2, &table2);
         let dc = dc.unwrap();
         assert!(dc.is_failed(0x1_0000_1000) && dc.is_failed(0x1_0000_2000));
         assert_eq!(dc.failed_count(), 2);
