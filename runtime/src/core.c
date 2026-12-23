@@ -331,12 +331,53 @@ w64_fn w64_find(const char *dll, const char *name)
     return NULL;
 }
 
-typedef struct { w64_fn fn; const char *dll, *name; } slot_t;
+typedef struct { w64_fn fn; const char *dll, *name; uint8_t no_xmm; } slot_t;
 static slot_t g_slots[W64_SENT_SLOTS];
 static uint32_t g_nslots;
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void unimpl_import(CPU *c);
+
+/* Perf #50: verified leaf Win32 imports that never read/write c->xmm and never call back into guest code.
+ * Allows se_dispatch_bridge to skip the 512-byte XMM copy + flag pack/unpack on hot locks/timers/TLS. */
+static uint8_t is_leaf_no_xmm_import(const char *name)
+{
+    if (!name) return 0;
+    static const char *const k_leaf[] = {
+        "EnterCriticalSection", "LeaveCriticalSection", "TryEnterCriticalSection",
+        "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount",
+        "InitializeCriticalSectionEx", "DeleteCriticalSection",
+        "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+        "AcquireSRWLockShared", "ReleaseSRWLockShared",
+        "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared",
+        "WakeConditionVariable", "WakeAllConditionVariable",
+        "SleepConditionVariableCS", "SleepConditionVariableSRW",
+        "WaitForSingleObject", "WaitForSingleObjectEx",
+        "WaitForMultipleObjects", "WaitForMultipleObjectsEx",
+        "SetEvent", "ResetEvent", "ReleaseSemaphore", "ReleaseMutex",
+        "Sleep", "SleepEx", "SwitchToThread", "YieldProcessor",
+        "QueryPerformanceCounter", "QueryPerformanceFrequency",
+        "GetTickCount", "GetTickCount64", "GetSystemTimeAsFileTime",
+        "TlsGetValue", "TlsSetValue",
+        "GetCurrentThreadId", "GetCurrentProcessId",
+        "GetCurrentThread", "GetCurrentProcess",
+        "GetLastError", "SetLastError",
+        "HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize", "GetProcessHeap",
+        "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery",
+        "InterlockedIncrement", "InterlockedDecrement",
+        "InterlockedExchange", "InterlockedCompareExchange", "InterlockedExchangeAdd",
+    };
+    for (size_t k = 0; k < sizeof(k_leaf) / sizeof(k_leaf[0]); k++)
+        if (strcmp(name, k_leaf[k]) == 0) return 1;
+    return 0;
+}
+
+int w64_hle_is_no_xmm(uint64_t target)
+{
+    if (!W64_IS_SENTINEL(target)) return 0;
+    uint64_t i = (target - HLE_BASE) / HLE_STRIDE;
+    return (i < g_nslots && g_slots[i].fn && g_slots[i].no_xmm) ? 1 : 0;
+}
 
 uint64_t w64_hostfn(const char *name, w64_fn fn)
 {
@@ -346,6 +387,7 @@ uint64_t w64_hostfn(const char *name, w64_fn fn)
     if (g_nslots >= W64_SENT_SLOTS) { pthread_mutex_unlock(&g_slot_mu); w64_fatal(NULL, "out of host-function slots"); }
     uint32_t i = g_nslots++;
     g_slots[i].fn = fn; g_slots[i].name = name; g_slots[i].dll = "host";
+    g_slots[i].no_xmm = is_leaf_no_xmm_import(name);
     pthread_mutex_unlock(&g_slot_mu);
     return HLE_SENTINEL(i);
 }
@@ -358,6 +400,7 @@ uint32_t w64_import_slot(const char *dll, const char *name)
     if (g_nslots >= W64_SENT_SLOTS) { pthread_mutex_unlock(&g_slot_mu); w64_fatal(NULL, "out of host-function slots"); }
     uint32_t i = g_nslots++;
     g_slots[i].fn = w64_find(dll, name); g_slots[i].name = name; g_slots[i].dll = dll;
+    g_slots[i].no_xmm = is_leaf_no_xmm_import(name);
     pthread_mutex_unlock(&g_slot_mu);
     return i;
 }

@@ -609,17 +609,18 @@ fn compute_live_flags(
 }
 
 /// Perf #48: Per-CALL backward live-register analysis.
-/// Returns `(live_gprs, live_xmms)` needed immediately AFTER each `CALL` / `IndirectCall` PC.
-/// Soundness invariants:
-/// 1. Every `RET`, `CALL`, tail jump, exit, or barrier marks ALL `usage.written_gprs`/`written_xmms`
-///    as LIVE so `flush_state_for_call_or_ret`/`flush_state_to_cpu` can never store a stale pre-call value.
-/// 2. Only full-width GPR writes (32/64-bit, excluding RSP) and full-128-bit XMM writes kill a register.
-/// 3. Any unknown/partial/barrier instruction falls back conservatively to `(usage.used_gprs, usage.used_xmms)`.
-fn compute_post_call_live_regs(
+/// Perf #50: Joint forward dirty-register + backward post-call liveness analysis.
+/// Returns `(pre_flush, post_reload)`:
+/// - `pre_flush[pc]`: exact `(dirty_gprs, dirty_xmms)` modified since entry or last `CALL`,
+///   used by `flush_state_for_call_or_ret` at `CALL` and `RET` to avoid flushing untouched regs.
+/// - `post_reload[pc]`: exact `(live_gprs, live_xmms)` needed immediately AFTER each `CALL`,
+///   tightened because subsequent `CALL`/`RET` sites only read `pre_flush[site]` instead of all
+///   `usage.written_*` regs and `CALL` kills post-call SSA liveness.
+fn compute_call_reg_masks(
     decoded: &DecodedFunction,
     usage: &FunctionUsage,
     stop_pc: u64,
-) -> HashMap<u64, (u16, u16)> {
+) -> (HashMap<u64, (u16, u16)>, HashMap<u64, (u16, u16)>) {
     let mut starts: Vec<u64> = decoded.block_starts.iter().copied()
         .filter(|s| decoded.instructions.contains_key(s))
         .collect();
@@ -646,7 +647,7 @@ fn compute_post_call_live_regs(
         if stop_pc != 0 && pc == stop_pc {
             return true;
         }
-        if ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() {
+        if ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() || ins.has_lock_prefix() {
             return true;
         }
         match ins.flow_control() {
@@ -654,28 +655,53 @@ fn compute_post_call_live_regs(
             | FlowControl::XbeginXabortXend => return true,
             _ => {}
         }
+        let m = ins.mnemonic();
+        if m == Mnemonic::Imul && ins.op_count() == 1 {
+            return true;
+        }
+        if matches!(m, Mnemonic::Movsd | Mnemonic::Cmpsd) && ins.op_count() == 0 {
+            return true;
+        }
         matches!(
-            ins.mnemonic(),
+            m,
             Mnemonic::Cpuid | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Syscall
             | Mnemonic::Sysenter | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int
             | Mnemonic::Fxsave | Mnemonic::Xsave | Mnemonic::Fxrstor | Mnemonic::Xrstor
             | Mnemonic::Xgetbv | Mnemonic::Pushfq | Mnemonic::Popfq
+            | Mnemonic::Mul | Mnemonic::Div | Mnemonic::Idiv
+            | Mnemonic::Cmpxchg | Mnemonic::Xadd | Mnemonic::Cmpxchg16b
+            | Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsq
+            | Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+            | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq
+            | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsq
+            | Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq
+            | Mnemonic::Fld | Mnemonic::Fild | Mnemonic::Fldz | Mnemonic::Fld1
+            | Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp
+            | Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fmul | Mnemonic::Fdiv
+            | Mnemonic::Faddp | Mnemonic::Fsubp | Mnemonic::Fmulp | Mnemonic::Fdivp
+            | Mnemonic::Fiadd | Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr
+            | Mnemonic::Fnstsw | Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcomi | Mnemonic::Fcomip
+            | Mnemonic::Fchs | Mnemonic::Fabs | Mnemonic::Fsqrt | Mnemonic::Fxch | Mnemonic::Frndint
+            | Mnemonic::Fcmovb | Mnemonic::Fcmovnb | Mnemonic::Fcmove | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovbe | Mnemonic::Fcmovnbe | Mnemonic::Fcmovu | Mnemonic::Fcmovnu
         )
     };
 
     let mut factory = InstructionInfoFactory::new();
 
-    // Per-instruction transfer: returns (reads_g, kills_g, reads_x, kills_x, is_call, is_barrier)
-    let mut insn_info = |pc: u64, ins: &Instruction| -> (u16, u16, u16, u16, bool, bool) {
+    // Per-instruction transfer: (reads_g, kills_g, writes_g, reads_x, kills_x, writes_x, is_call, is_bar)
+    let mut insn_info = |pc: u64, ins: &Instruction| -> (u16, u16, u16, u16, u16, u16, bool, bool) {
         if is_reg_barrier(pc, ins) {
-            return (all_g, 0, all_x, 0, false, true);
+            return (all_g, 0, flush_g, all_x, 0, flush_x, false, true);
         }
         let is_call = matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
         let m = ins.mnemonic();
         let mut rg = 0u16;
         let mut kg = 0u16;
+        let mut wg = 0u16;
         let mut rx = 0u16;
         let mut kx = 0u16;
+        let mut wx = 0u16;
 
         let info = factory.info(ins);
         for ur in info.used_registers() {
@@ -686,15 +712,16 @@ fn compute_post_call_live_regs(
                         rg |= bit;
                     }
                     OpAccess::Write => {
+                        wg |= bit;
                         if width >= 4 && idx != 4 {
                             kg |= bit;
                         } else {
-                            // 8/16-bit write preserves upper bits -> reads old register value
                             rg |= bit;
                         }
                     }
                     OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondWrite => {
                         rg |= bit;
+                        wg |= bit;
                     }
                     _ => {}
                 }
@@ -705,6 +732,7 @@ fn compute_post_call_live_regs(
                         rx |= bit;
                     }
                     OpAccess::Write => {
+                        wx |= bit;
                         if is_full_xmm_kill(m) {
                             kx |= bit;
                         } else {
@@ -713,6 +741,7 @@ fn compute_post_call_live_regs(
                     }
                     OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondWrite => {
                         rx |= bit;
+                        wx |= bit;
                     }
                     _ => {}
                 }
@@ -727,19 +756,22 @@ fn compute_post_call_live_regs(
         if matches!(m, Mnemonic::Blendvps | Mnemonic::Blendvpd | Mnemonic::Pblendvb) {
             rx |= 1u16 << 0;
         }
-        // Any register both read and killed in the same instruction is NOT killed before its own read.
         kg &= !rg;
         kx &= !rx;
-        (rg & all_g, kg & all_g, rx & all_x, kx & all_x, is_call, false)
+        (rg & all_g, kg & all_g, wg & flush_g, rx & all_x, kx & all_x, wx & flush_x, is_call, false)
     };
 
     struct RegBlk {
         pcs: Vec<u64>,
         succ: [Option<u64>; 2],
+        exits_ret_pc: Option<u64>,
         exits_to_flush: bool,
         exits_all_live: bool,
-        // Summary of walking backwards through block:
-        // live_in = (live_out & !kill) | gen
+        // Forward dirty summary: out = (if fwd_resets { 0 } else { in }) | fwd_gen
+        fwd_resets: bool,
+        fwd_gen_g: u16,
+        fwd_gen_x: u16,
+        // Backward live summary: live_in = (live_out & !kill) | gen
         gen_g: u16,
         kill_g: u16,
         gen_x: u16,
@@ -751,11 +783,19 @@ fn compute_post_call_live_regs(
         blk_map.insert(s, idx);
     }
 
+    // Cache per-instruction info once so Pass 1 + Pass 2 do zero redundant iced decoding.
+    let mut info_map: HashMap<u64, (u16, u16, u16, u16, u16, u16, bool, bool)> =
+        HashMap::with_capacity(decoded.instructions.len());
+    for (&ipc, ins) in &decoded.instructions {
+        info_map.insert(ipc, insn_info(ipc, ins));
+    }
+
     let mut blks: Vec<RegBlk> = Vec::with_capacity(starts.len());
     for &start in &starts {
         let mut pcs = Vec::new();
         let mut pc = start;
         let mut succ = [None, None];
+        let mut exits_ret_pc = None;
         let mut exits_to_flush = false;
         let mut exits_all_live = true;
         while let Some(ins) = decoded.instructions.get(&pc) {
@@ -788,6 +828,7 @@ fn compute_post_call_live_regs(
                     break;
                 }
                 FlowControl::Return => {
+                    exits_ret_pc = Some(pc);
                     exits_to_flush = true;
                     exits_all_live = false;
                     break;
@@ -805,25 +846,116 @@ fn compute_post_call_live_regs(
                 }
             }
         }
+        // Pass 1 local forward dirty summary
+        let mut fwd_resets = false;
+        let mut fwd_gen_g = 0u16;
+        let mut fwd_gen_x = 0u16;
+        for &ipc in &pcs {
+            let (_rg, _kg, wg, _rx, _kx, wx, is_call, is_bar) = info_map[&ipc];
+            if is_bar {
+                fwd_gen_g = flush_g;
+                fwd_gen_x = flush_x;
+            } else if is_call {
+                fwd_resets = true;
+                fwd_gen_g = 0;
+                fwd_gen_x = 0;
+            } else {
+                fwd_gen_g |= wg;
+                fwd_gen_x |= wx;
+            }
+        }
+        blks.push(RegBlk {
+            pcs,
+            succ,
+            exits_ret_pc,
+            exits_to_flush,
+            exits_all_live,
+            fwd_resets,
+            fwd_gen_g,
+            fwd_gen_x,
+            gen_g: 0,
+            kill_g: 0,
+            gen_x: 0,
+            kill_x: 0,
+        });
+    }
+
+    // Pass 1: Forward fixed-point for dirty_in / dirty_out
+    let n = blks.len();
+    let mut dirty_in_g = vec![0u16; n];
+    let mut dirty_in_x = vec![0u16; n];
+    let mut fwd_converged = false;
+    for _ in 0..64 {
+        let mut changed = false;
+        for i in 0..n {
+            let out_g = if blks[i].fwd_resets { blks[i].fwd_gen_g } else { dirty_in_g[i] | blks[i].fwd_gen_g };
+            let out_x = if blks[i].fwd_resets { blks[i].fwd_gen_x } else { dirty_in_x[i] | blks[i].fwd_gen_x };
+            for s in blks[i].succ.into_iter().flatten() {
+                if let Some(&si) = blk_map.get(&s) {
+                    let ng = dirty_in_g[si] | out_g;
+                    let nx = dirty_in_x[si] | out_x;
+                    if ng != dirty_in_g[si] || nx != dirty_in_x[si] {
+                        dirty_in_g[si] = ng;
+                        dirty_in_x[si] = nx;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            fwd_converged = true;
+            break;
+        }
+    }
+
+    let mut pre_flush: HashMap<u64, (u16, u16)> = HashMap::new();
+    if fwd_converged {
+        for (i, blk) in blks.iter().enumerate() {
+            let mut dg = dirty_in_g[i];
+            let mut dx = dirty_in_x[i];
+            for &ipc in &blk.pcs {
+                let (_rg, _kg, wg, _rx, _kx, wx, is_call, is_bar) = info_map[&ipc];
+                if is_call {
+                    pre_flush.insert(ipc, ((dg | rsp_bit) & flush_g, dx & flush_x));
+                    dg = 0;
+                    dx = 0;
+                } else if blk.exits_ret_pc == Some(ipc) {
+                    pre_flush.insert(ipc, ((dg | rsp_bit) & flush_g, dx & flush_x));
+                } else if is_bar {
+                    dg = flush_g;
+                    dx = flush_x;
+                } else {
+                    dg |= wg;
+                    dx |= wx;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Build backward liveness summaries using exact pre_flush[ipc] at CALL sites.
+    for blk in &mut blks {
         let mut gen_g = 0u16;
         let mut kill_g = 0u16;
         let mut gen_x = 0u16;
         let mut kill_x = 0u16;
-        for &ipc in pcs.iter().rev() {
-            let ins = &decoded.instructions[&ipc];
-            let (rg, kg, rx, kx, is_call, is_bar) = insn_info(ipc, ins);
+        for &ipc in blk.pcs.iter().rev() {
+            let (rg, kg, _wg, rx, kx, _wx, is_call, is_bar) = info_map[&ipc];
             if is_bar {
                 gen_g = all_g;
                 kill_g = 0;
                 gen_x = all_x;
                 kill_x = 0;
             } else if is_call {
-                // CALL flushes all written regs before calling, then reloads live regs after.
-                // Walking backwards across CALL: pre-call live = (post-call & !kill) | flush | rg
-                gen_g = (gen_g & !kg) | rg | flush_g;
-                kill_g = (kill_g | kg) & !(rg | flush_g);
-                gen_x = (gen_x & !kx) | rx | flush_x;
-                kill_x = (kill_x | kx) & !(rx | flush_x);
+                // CALL flushes pre_flush[ipc] before calling and reloads post-call live regs after.
+                // Any post-call live reg is reloaded from SeCpu by this CALL, so pre-call SSA vars
+                // are only live if read by the CALL itself or flushed by pre_flush[ipc].
+                let (pf_g, pf_x) = pre_flush.get(&ipc).copied().unwrap_or((flush_g, flush_x));
+                let need_g = (rg | pf_g) & all_g;
+                let need_x = (rx | pf_x) & all_x;
+                gen_g = need_g;
+                kill_g = all_g & !need_g;
+                gen_x = need_x;
+                kill_x = all_x & !need_x;
             } else {
                 gen_g = (gen_g & !kg) | rg;
                 kill_g = (kill_g | kg) & !rg;
@@ -831,19 +963,12 @@ fn compute_post_call_live_regs(
                 kill_x = (kill_x | kx) & !rx;
             }
         }
-        blks.push(RegBlk {
-            pcs,
-            succ,
-            exits_to_flush,
-            exits_all_live,
-            gen_g,
-            kill_g,
-            gen_x,
-            kill_x,
-        });
+        blk.gen_g = gen_g;
+        blk.kill_g = kill_g;
+        blk.gen_x = gen_x;
+        blk.kill_x = kill_x;
     }
 
-    let n = blks.len();
     let mut live_in_g = vec![0u16; n];
     let mut live_in_x = vec![0u16; n];
     let mut live_out_g = vec![0u16; n];
@@ -853,19 +978,14 @@ fn compute_post_call_live_regs(
     for _ in 0..64 {
         let mut changed = false;
         for i in (0..n).rev() {
-            let mut out_g = if blks[i].exits_all_live {
-                all_g
+            let (mut out_g, mut out_x) = if blks[i].exits_all_live {
+                (all_g, all_x)
+            } else if let Some(ret_pc) = blks[i].exits_ret_pc {
+                pre_flush.get(&ret_pc).copied().unwrap_or((flush_g, flush_x))
             } else if blks[i].exits_to_flush {
-                flush_g
+                (flush_g, flush_x)
             } else {
-                0u16
-            };
-            let mut out_x = if blks[i].exits_all_live {
-                all_x
-            } else if blks[i].exits_to_flush {
-                flush_x
-            } else {
-                0u16
+                (0u16, 0u16)
             };
             for s in blks[i].succ.into_iter().flatten() {
                 if let Some(&si) = blk_map.get(&s) {
@@ -891,34 +1011,34 @@ fn compute_post_call_live_regs(
         }
     }
 
-    let mut result: HashMap<u64, (u16, u16)> = HashMap::new();
+    let mut post_reload: HashMap<u64, (u16, u16)> = HashMap::new();
     if !converged {
-        return result;
+        return (HashMap::new(), post_reload);
     }
 
     for (i, blk) in blks.iter().enumerate() {
         let mut lg = live_out_g[i];
         let mut lx = live_out_x[i];
         for &ipc in blk.pcs.iter().rev() {
-            let ins = &decoded.instructions[&ipc];
-            let (rg, kg, rx, kx, is_call, is_bar) = insn_info(ipc, ins);
+            let (rg, kg, _wg, rx, kx, _wx, is_call, is_bar) = info_map[&ipc];
             if is_call {
                 // Record exact registers live AFTER this CALL (always keep RSP).
-                result.insert(ipc, ((lg | rsp_bit) & all_g, lx & all_x));
+                post_reload.insert(ipc, ((lg | rsp_bit) & all_g, lx & all_x));
             }
             if is_bar {
                 lg = all_g;
                 lx = all_x;
             } else if is_call {
-                lg = (lg & !kg) | rg | flush_g;
-                lx = (lx & !kx) | rx | flush_x;
+                let (pf_g, pf_x) = pre_flush.get(&ipc).copied().unwrap_or((flush_g, flush_x));
+                lg = (rg | pf_g) & all_g;
+                lx = (rx | pf_x) & all_x;
             } else {
                 lg = (lg & !kg) | rg;
                 lx = (lx & !kx) | rx;
             }
         }
     }
-    result
+    (pre_flush, post_reload)
 }
 
 /// Relocatable compiled native machine code for a single guest function.
@@ -1434,6 +1554,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cur_blk_dirty_store: bool,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
     pub(crate) cur_live_flags: u32,
+    pub(crate) cur_flush_gprs: u16,
+    pub(crate) cur_flush_xmms: u16,
     pub(crate) cur_post_call_gprs: u16,
     pub(crate) cur_post_call_xmms: u16,
     pub(crate) usage: FunctionUsage,
@@ -1555,19 +1677,27 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn flush_state_for_call_or_ret(&mut self) {
         let flush_flags = self.usage.writes_flags && (!self.identity_mem || self.usage.writes_df);
-        self.flush_state_to_cpu_ex(flush_flags);
+        if self.identity_mem {
+            self.flush_state_to_cpu_masked(self.cur_flush_gprs, self.cur_flush_xmms, flush_flags);
+        } else {
+            self.flush_state_to_cpu_ex(flush_flags);
+        }
     }
 
     pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
+        self.flush_state_to_cpu_masked(self.usage.written_gprs, self.usage.written_xmms, flush_flags);
+    }
+
+    pub(crate) fn flush_state_to_cpu_masked(&mut self, gpr_mask: u16, xmm_mask: u16, flush_flags: bool) {
         let mf = mf_trusted();
-        let written = self.usage.written_gprs;
+        let written = gpr_mask & self.usage.used_gprs;
         for i in 0..16 {
             if (written & (1u16 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
                 self.b.ins().store(mf, v, self.cpu, (i * 8) as i32);
             }
         }
-        let wx = self.usage.written_xmms;
+        let wx = xmm_mask & self.usage.used_xmms;
         if wx != 0 {
             let mfx = mf_xmm();
             for i in 0..16 {
@@ -4372,10 +4502,10 @@ pub fn compile_function_for_isa_with_tso(
     };
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
     let usage = compute_function_usage(decoded, &live_flags);
-    let post_call_live = if identity_mem {
-        compute_post_call_live_regs(decoded, &usage, stop_pc)
+    let (pre_flush, post_call_live) = if identity_mem {
+        compute_call_reg_masks(decoded, &usage, stop_pc)
     } else {
-        HashMap::new()
+        (HashMap::new(), HashMap::new())
     };
     let cc = CallConv::triple_default(isa.triple());
 
@@ -4459,6 +4589,8 @@ pub fn compile_function_for_isa_with_tso(
             cur_blk_dirty_store: false,
             ro_ranges: decoded.ro_ranges.clone(),
             cur_live_flags: ALL_ARITH_FLAGS,
+            cur_flush_gprs: usage.written_gprs,
+            cur_flush_xmms: usage.written_xmms,
             cur_post_call_gprs: usage.used_gprs,
             cur_post_call_xmms: usage.used_xmms,
             usage,
@@ -4533,6 +4665,12 @@ pub fn compile_function_for_isa_with_tso(
                 }
                 steps_in_blk += 1;
                 lower.cur_live_flags = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+                let (pf_g, pf_x) = pre_flush
+                    .get(&pc)
+                    .copied()
+                    .unwrap_or((lower.usage.written_gprs, lower.usage.written_xmms));
+                lower.cur_flush_gprs = pf_g;
+                lower.cur_flush_xmms = pf_x;
                 let (pc_g, pc_x) = post_call_live
                     .get(&pc)
                     .copied()
@@ -5134,8 +5272,16 @@ mod tests {
         let decoded = decode_snippet(code);
         let live_flags = compute_live_flags(&decoded, 0, true);
         let usage = compute_function_usage(&decoded, &live_flags);
-        let pcl = compute_post_call_live_regs(&decoded, &usage, 0);
+        let (pf, pcl) = compute_call_reg_masks(&decoded, &usage, 0);
         let call_pc = decoded.entry + 10;
+        let ret_pc = decoded.entry + 27;
+        let (fg, _fx) = pf.get(&call_pc).copied().expect("call_pc pre_flush must be present");
+        // RCX (1) and RDX (2) were written before call -> flushed; RAX (0) was NOT written -> skipped!
+        assert_ne!(fg & (1 << 1), 0, "RCX must be flushed before call");
+        assert_ne!(fg & (1 << 2), 0, "RDX must be flushed before call");
+        assert_eq!(fg & (1 << 0), 0, "RAX was not dirty before call");
+        let (rg_ret, _) = pf.get(&ret_pc).copied().expect("ret_pc pre_flush must be present");
+        assert_ne!(rg_ret & (1 << 0), 0, "RAX written after call must be flushed at ret");
         let (lg, _lx) = pcl.get(&call_pc).copied().expect("call_pc must be present");
         // RAX (bit 0) is read by `add eax, ecx` -> MUST stay live
         assert_ne!(lg & (1 << 0), 0, "RAX must remain live after call");

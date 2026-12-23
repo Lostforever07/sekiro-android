@@ -181,23 +181,21 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-/* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8),
- * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls. */
-int w64_native_call_fast_r(uint64_t *r, uint64_t fn)
+/* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8 / NK_CLEAR_DSV),
+ * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls.
+ * Perf #50: probe TLS t_kcache FIRST (only verified native COM fn pointers are ever inserted),
+ * eliminating the per-call LDAR acquire barrier and PT_LOAD range loop on 99.9% of D3D11 calls. */
+int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
 {
-    /* dxvk-modern-v2: hot COM methods may live in libdxvk_d3d11.so,
-     * not the game library; the range list is a handful of entries,
-     * ready flag first so an uninitialised bridge falls to the
-     * generic path (which initialises it) instead of racing
-     * dl_iterate_phdr. */
-    if (__builtin_expect(!__atomic_load_n(&g_ranges_ready, __ATOMIC_ACQUIRE) ||
-                         !w64_ranges_code(g_ranges, g_nranges, fn), 0))
-        return 0;
+    if (__builtin_expect(!fn, 0)) return 0;
     uint32_t ci = (uint32_t)((fn >> 4) ^ (fn >> 13)) & 511u;
     int kind = 0;
     if (__builtin_expect(t_kcache[ci].fn == fn, 1)) {
         kind = t_kcache[ci].kind;
     } else {
+        if (__builtin_expect(!__atomic_load_n(&g_ranges_ready, __ATOMIC_ACQUIRE) ||
+                             !w64_ranges_code(g_ranges, g_nranges, fn), 0))
+            return 0;
         uint32_t h = (uint32_t)((fn * 0x9E3779B97F4A7C15ull) >> (64 - KBITS));
         for (uint32_t k = 0; k < (1u << KBITS); k++, h = (h + 1) & ((1u << KBITS) - 1)) {
             uint64_t key = __atomic_load_n(&g_kinds[h].key, __ATOMIC_ACQUIRE);
@@ -215,6 +213,15 @@ int w64_native_call_fast_r(uint64_t *r, uint64_t fn)
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
         r[4] += 8;
+        return 1;
+    }
+    if (__builtin_expect(kind == NK_CLEAR_DSV && xmm != NULL, 0)) {
+        /* (this, dsv, UINT flags, FLOAT depth in xmm3.f32[0], UINT8 stencil at [rsp+0x28]) */
+        uint64_t sp = r[4];
+        float depth = ((const float *)xmm)[12];
+        ((void (*)(void *, void *, uint32_t, float, uint8_t))(uintptr_t)fn)(
+            (void *)(uintptr_t)r[1], (void *)(uintptr_t)r[2], (uint32_t)r[8], depth, (uint8_t)rd64(sp + 0x28));
+        r[4] = sp + 8;
         return 1;
     }
     return 0;
