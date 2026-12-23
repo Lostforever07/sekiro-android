@@ -869,25 +869,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         }
         if (freopen(errp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
-    {
-        /* Android 12+ ADPF CPU performance hint: boost main thread on big/prime core */
-        void *h_and = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
-        if (h_and) {
-            typedef void *(*fn_get_mgr)(void);
-            typedef void *(*fn_create)(void *, const int32_t *, size_t, int64_t);
-            typedef int (*fn_report)(void *, int64_t);
-            fn_get_mgr p_mgr = (fn_get_mgr)dlsym(h_and, "APerformanceHint_getManager");
-            fn_create p_create = (fn_create)dlsym(h_and, "APerformanceHint_createSession");
-            fn_report p_report = (fn_report)dlsym(h_and, "APerformanceHint_reportActualWorkDuration");
-            if (p_mgr && p_create) {
-                void *mgr = p_mgr();
-                int32_t tid = (int32_t)gettid();
-                void *sess = mgr ? p_create(mgr, &tid, 1, 16666667LL) : NULL;
-                if (sess && p_report) p_report(sess, 25000000LL);
-                fprintf(stderr, "[adpf] session=%s tid=%d target=16666667ns\n", sess ? "ok" : "null", tid);
-            }
-        }
-    }
+    /* Perf #48: ADPF session is created on the actual render thread + guest worker
+     * threads in gfx/hp_d3d11.cpp (not the idle SDL UI loop thread here). */
     fprintf(stderr, "===== launch =====\n[WinFG] SDL_main start SOTTR_WINFG=%s SOTTR_UPSCALE=%s SOTTR_SURFACE_SIZE=%s\n"
                     "[input] hw-pad-xinput-only-v2 keyboard-mirror=0 gamepad-back-esc=0 trigger-fallback=android-key+axis sdl-axis=kept touch-nav=kept sparse-proof-v1=present+device+input\n",
             getenv("SOTTR_WINFG") ? getenv("SOTTR_WINFG") : "<unset>",
@@ -1112,7 +1095,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             const char *e_fx  = getenv("W64_GFX_FX_LOW");
             const char *e_wat = getenv("W64_GFX_WATER_LOW");
             const char *e_sha = getenv("W64_GFX_SHADE_LOW");
-            const char *e_aa  = getenv("W64_AA");
+            const char *e_aa  = getenv("W64_AA_MODE"); if (!e_aa || !*e_aa) e_aa = getenv("W64_AA");
             const char *e_mb  = getenv("W64_MOTION_BLUR");
             const char *e_dof = getenv("W64_DOF");
             const char *q_tex = (e_tex && *e_tex == '1') ? "LOW" : base;

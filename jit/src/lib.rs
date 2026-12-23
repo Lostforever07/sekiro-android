@@ -630,6 +630,124 @@ extern "C" fn se_hle_memset(c: *mut SeCpu) -> i32 {
     }
 }
 
+
+// Perf #48: Verified Sekiro GXScene runtime true-OFF switch hook.
+// Captures GXScene* directly from RCX on Sekiro's own get_ssr1 (0x142680) and
+// get_sun_shd (0x1426e0) leaf getters and clears all user-disabled non-water
+// GXScene 1-byte switches in RAM (+0x10FE2..+0x10FFA), surviving area loads
+// and death screens. Water (+0x10FF2, +0x10FF3, +0x10FF7) is strictly untouched.
+static SEKIRO_GX_MASK: OnceLock<u32> = OnceLock::new();
+static SEKIRO_GX_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn sekiro_gx_off_mask() -> u32 {
+    *SEKIRO_GX_MASK.get_or_init(|| {
+        let eq1 = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
+        let eq0 = |k: &str| std::env::var(k).map(|v| v == "0").unwrap_or(false);
+        let aa_off = std::env::var("W64_AA_MODE")
+            .or_else(|_| std::env::var("W64_AA"))
+            .map(|v| v == "off")
+            .unwrap_or(false);
+        let mut m = 0u32;
+        if eq1("W64_GFX_AO_OFF")     { m |= 1 << 0; } // SSAO (+0x10FE2) + AO Fields (+0x10FF8)
+        if eq0("W64_MOTION_BLUR")    { m |= 1 << 1; } // Motion Blur (+0x10FE3)
+        if aa_off                    { m |= 1 << 2; } // Anti-Aliasing (+0x10FE4)
+        if eq1("W64_GFX_SHADOW_LOW") { m |= 1 << 3; } // Sun/Static/Above/Light Shadows (+0x10FE6..8, +0x10FEA)
+        if eq1("W64_GFX_LIGHT_LOW")  { m |= 1 << 4; } // Dynamic Lights (+0x10FE9) + Light Shadows (+0x10FEA)
+        if eq0("W64_DOF")            { m |= 1 << 5; } // Lens Effects (+0x10FEC, +0x10FED)
+        if eq1("W64_GFX_VOL_OFF")    { m |= 1 << 6; } // Light Scatter (+0x10FEF)
+        if eq1("W64_GFX_SSR_OFF")    { m |= 1 << 7; } // SSR (+0x10FF0) + Env Refl (+0x10FF9) + Wet (+0x10FFA)
+        if eq1("W64_GFX_SHADE_LOW")  { m |= 1 << 8; } // Skin Shading (+0x10FF1) + Wet (+0x10FFA)
+        m
+    })
+}
+
+#[inline]
+unsafe fn sekiro_gx_apply_scene_flags(scene: u64) {
+    if scene < 0x10000 || scene >= 0x0000_8000_0000_0000 {
+        return;
+    }
+    let m = sekiro_gx_off_mask();
+    if m == 0 {
+        return;
+    }
+    let clr = |off: u64| {
+        let p = (scene + off) as *mut u8;
+        if core::ptr::read_volatile(p) != 0 {
+            core::ptr::write_volatile(p, 0);
+        }
+    };
+    if (m & (1 << 0)) != 0 { clr(0x10fe2); clr(0x10ff8); }
+    if (m & (1 << 1)) != 0 { clr(0x10fe3); }
+    if (m & (1 << 2)) != 0 { clr(0x10fe4); }
+    if (m & (1 << 3)) != 0 { clr(0x10fe6); clr(0x10fe7); clr(0x10fe8); clr(0x10fea); }
+    if (m & (1 << 4)) != 0 { clr(0x10fe9); clr(0x10fea); }
+    if (m & (1 << 5)) != 0 { clr(0x10fec); clr(0x10fed); }
+    if (m & (1 << 6)) != 0 { clr(0x10fef); }
+    if (m & (1 << 7)) != 0 { clr(0x10ff0); clr(0x10ff9); clr(0x10ffa); }
+    if (m & (1 << 8)) != 0 { clr(0x10ff1); clr(0x10ffa); }
+    if !SEKIRO_GX_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[sekiro] gx-scene-off active scene=0x{:x} mask=0x{:x} (ao={} mb={} aa={} shd={} lgt={} lens={} vol={} ssr={} sss={})",
+            scene, m,
+            (m >> 0) & 1, (m >> 1) & 1, (m >> 2) & 1,
+            (m >> 3) & 1, (m >> 4) & 1, (m >> 5) & 1,
+            (m >> 6) & 1, (m >> 7) & 1, (m >> 8) & 1,
+        );
+    }
+}
+
+extern "C" fn se_hle_gx_get_ssr1(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let scene = cpu.r[1]; // RCX = GXScene*
+        sekiro_gx_apply_scene_flags(scene);
+        let mut al = 0u8;
+        if scene >= 0x10000 && scene < 0x0000_8000_0000_0000 {
+            if core::ptr::read_volatile((scene + 0x10ff0) as *const u8) != 0 {
+                let sub = core::ptr::read_volatile((scene + 0x10e48) as *const u64);
+                if sub >= 0x10000 && sub < 0x0000_8000_0000_0000
+                    && core::ptr::read_volatile((sub + 0x1c) as *const u8) != 0
+                    && core::ptr::read_volatile((sub + 0x6c) as *const u8) != 0
+                {
+                    al = 1;
+                }
+            }
+        }
+        cpu.r[0] = al as u64;
+        let rsp = cpu.r[4];
+        cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+        cpu.r[4] = rsp.wrapping_add(8);
+        crate::cpu::SE_OK
+    }
+}
+
+extern "C" fn se_hle_gx_get_sun_shd(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let scene = cpu.r[1]; // RCX = GXScene*
+        sekiro_gx_apply_scene_flags(scene);
+        let mut global_on = 1u8;
+        let gx_sys = core::ptr::read_volatile((0x14000_0000u64 + 0x3f3b490u64) as *const u64);
+        if gx_sys >= 0x10000 && gx_sys < 0x0000_8000_0000_0000 {
+            let cfg = core::ptr::read_volatile((gx_sys + 0x12620) as *const u64);
+            if cfg >= 0x10000 && cfg < 0x0000_8000_0000_0000 {
+                global_on = core::ptr::read_volatile((cfg + 0x30) as *const u8);
+            }
+        }
+        let scene_on = if scene >= 0x10000 && scene < 0x0000_8000_0000_0000 {
+            core::ptr::read_volatile((scene + 0x10fe6) as *const u8)
+        } else {
+            0
+        };
+        cpu.r[0] = if global_on != 0 && scene_on != 0 { 1 } else { 0 };
+        let rsp = cpu.r[4];
+        cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+        cpu.r[4] = rsp.wrapping_add(8);
+        crate::cpu::SE_OK
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_init(
     image_base: u64,
@@ -686,6 +804,20 @@ pub unsafe extern "C" fn w64_jit_init(
         {
             eng.nt_table.insert_tagged(image_base + off_memset as u64, se_hle_memset, false);
             eprintln!("[jit] HLE native ARM64 memset installed at 0x{:x}", image_base + off_memset as u64);
+        }
+        let off_gx_ssr1 = 0x142680usize;
+        if off_gx_ssr1 + 8 <= image_size
+            && &pe_slice[off_gx_ssr1..off_gx_ssr1 + 8] == &[0x80, 0xb9, 0xf0, 0x0f, 0x01, 0x00, 0x00, 0x74]
+        {
+            eng.nt_table.insert_tagged(image_base + off_gx_ssr1 as u64, se_hle_gx_get_ssr1, false);
+            eprintln!("[jit] HLE Sekiro GXScene hook (get_ssr1) installed at 0x{:x}", image_base + off_gx_ssr1 as u64);
+        }
+        let off_gx_sun = 0x1426e0usize;
+        if off_gx_sun + 8 <= image_size
+            && &pe_slice[off_gx_sun..off_gx_sun + 8] == &[0x48, 0x8b, 0x05, 0xa9, 0x8d, 0xdf, 0x03, 0x48]
+        {
+            eng.nt_table.insert_tagged(image_base + off_gx_sun as u64, se_hle_gx_get_sun_shd, false);
+            eprintln!("[jit] HLE Sekiro GXScene hook (get_sun_shd) installed at 0x{:x}", image_base + off_gx_sun as u64);
         }
     }
     {

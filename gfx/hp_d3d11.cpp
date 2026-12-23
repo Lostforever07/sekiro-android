@@ -38,6 +38,8 @@ void hp_wsi_present_begin(void);
 void hp_wsi_present_end(void);
 void w64_sem_release(uint64_t h);
 int w64_native_image(uint64_t va);   // runtime/src/native_call.c: game library + DXVK libraries
+extern uint64_t w64_image_base, w64_image_size;
+uint32_t w64_get_worker_tids(int32_t* out, uint32_t cap, uint32_t* out_gen);
 }
 
 extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -966,19 +968,25 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             typedef int   (*fn_report)(void*, int64_t);
             static int perf_init = 0;
             static void* adpf_sess = nullptr;
+            using fn_set_threads = int (*)(void*, const int32_t*, size_t);
             static fn_report adpf_report = nullptr;
+            static fn_set_threads adpf_set_threads = nullptr;
+            static int32_t render_tid = 0;
+            static uint32_t last_worker_gen = 0xFFFFFFFFu;
             if (!perf_init) {
                 perf_init = 1;
                 int32_t tid = (int32_t)syscall(SYS_gettid);
+                render_tid = tid;
                 void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
                 if (lib) {
                     auto gm = (fn_get_mgr)dlsym(lib, "APerformanceHint_getManager");
                     auto cs = (fn_create)dlsym(lib, "APerformanceHint_createSession");
                     adpf_report = (fn_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+                    adpf_set_threads = (fn_set_threads)dlsym(lib, "APerformanceHint_setThreads");
                     if (gm && cs && adpf_report) {
                         void* mgr = gm();
                         prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
-                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 28000000LL);
+                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 22000000LL);
                     }
                 }
                 unsigned long big_mask = 0;
@@ -1012,6 +1020,26 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 }
                 w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx",
                               tid, adpf_sess ? "ok" : "null", big_mask);
+            }
+            /* Perf #48: keep active guest worker TIDs registered in ADPF session so DVFS
+             * boosts Sekiro worker cores alongside the render thread (closes wall - thr-cpu gap). */
+            if (adpf_sess && adpf_set_threads && render_tid > 0) {
+                uint32_t cur_gen = 0;
+                w64_get_worker_tids(nullptr, 0, &cur_gen);
+                if (cur_gen != last_worker_gen) {
+                    int32_t wtids[16];
+                    uint32_t wn = w64_get_worker_tids(wtids, 15, &cur_gen);
+                    int32_t all[16];
+                    uint32_t cnt = 0;
+                    all[cnt++] = render_tid;
+                    for (uint32_t i = 0; i < wn && cnt < 16; i++) {
+                        if (wtids[i] > 0 && wtids[i] != render_tid) all[cnt++] = wtids[i];
+                    }
+                    if (adpf_set_threads(adpf_sess, all, cnt) == 0) {
+                        w64_log_error("[perf] adpf setThreads count=%u (render=%d)", cnt, render_tid);
+                    }
+                    last_worker_gen = cur_gen;
+                }
             }
             if (adpf_sess && adpf_report && prev_t && pt1 > prev_t) {
                 int64_t dur_ns = (int64_t)(pt1 - prev_t) * 1000LL;
@@ -1058,6 +1086,46 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
               w64_log_error("[dxgi] proof-v2 summary ok=%lu presents=%lu bad=%lu window-fps=%.1f",
                             ok, n, bad, now > t_win ? 600.0 / ((now - t_win) / 1e9) : 0.0);
               t_win = now;
+          }
+          /* Perf #48: When SHADOWS is turned OFF (W64_GFX_SHADOW_LOW=1), disable Sekiro's
+           * global Sun+Above shadow pass in RAM (GXRenderingSystem 0x3f3b490 -> +0x12620 -> +0x30 = 0).
+           * GraphicsConfig.xml stays at ShadowQuality=LOW so death/load screens never crash.
+           * Strictly verified against sekiro.exe PE TimeDateStamp=0x5fa3e066 / SizeOfImage=0x42d2000. */
+          if (hr == S_OK && (ok == 1 || ok % 60 == 0)) {
+              static int shd_checked = 0, shd_want = 0, shd_logged = 0;
+              if (!shd_checked) {
+                  shd_checked = 1;
+                  const char* e_shd = getenv("W64_GFX_SHADOW_LOW");
+                  if (e_shd && e_shd[0] == '1' && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+                      const uint8_t* base = reinterpret_cast<const uint8_t*>(w64_image_base);
+                      if (base[0] == 'M' && base[1] == 'Z') {
+                          uint32_t pe = 0;
+                          std::memcpy(&pe, base + 0x3C, 4);
+                          if (pe + 0x54 < w64_image_size) {
+                              uint32_t ts = 0, img_sz = 0;
+                              std::memcpy(&ts, base + pe + 8, 4);
+                              std::memcpy(&img_sz, base + pe + 24 + 56, 4);
+                              if (ts == 0x5fa3e066u && img_sz == 0x42d2000u) shd_want = 1;
+                          }
+                      }
+                  }
+              }
+              if (shd_want) {
+                  uint64_t gx = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3f3b490ULL);
+                  if (gx >= 0x10000ULL && gx < 0x0000800000000000ULL && (gx & 7ULL) == 0) {
+                      uint64_t cfg = *reinterpret_cast<volatile uint64_t*>(gx + 0x12620ULL);
+                      if (cfg >= 0x10000ULL && cfg < 0x0000800000000000ULL && (cfg & 7ULL) == 0) {
+                          volatile uint8_t* flag = reinterpret_cast<volatile uint8_t*>(cfg + 0x30ULL);
+                          if (*flag != 0) {
+                              *flag = 0;
+                              if (!shd_logged) {
+                                  shd_logged = 1;
+                                  w64_log_error("[sekiro] gx-shadow-off=1 (0x3f3b490->+0x12620->+0x30=0)");
+                              }
+                          }
+                      }
+                  }
+              }
           }
       } }
     return hr;

@@ -608,6 +608,319 @@ fn compute_live_flags(
     result
 }
 
+/// Perf #48: Per-CALL backward live-register analysis.
+/// Returns `(live_gprs, live_xmms)` needed immediately AFTER each `CALL` / `IndirectCall` PC.
+/// Soundness invariants:
+/// 1. Every `RET`, `CALL`, tail jump, exit, or barrier marks ALL `usage.written_gprs`/`written_xmms`
+///    as LIVE so `flush_state_for_call_or_ret`/`flush_state_to_cpu` can never store a stale pre-call value.
+/// 2. Only full-width GPR writes (32/64-bit, excluding RSP) and full-128-bit XMM writes kill a register.
+/// 3. Any unknown/partial/barrier instruction falls back conservatively to `(usage.used_gprs, usage.used_xmms)`.
+fn compute_post_call_live_regs(
+    decoded: &DecodedFunction,
+    usage: &FunctionUsage,
+    stop_pc: u64,
+) -> HashMap<u64, (u16, u16)> {
+    let mut starts: Vec<u64> = decoded.block_starts.iter().copied()
+        .filter(|s| decoded.instructions.contains_key(s))
+        .collect();
+    starts.sort_unstable();
+
+    let all_g = usage.used_gprs;
+    let all_x = usage.used_xmms;
+    let flush_g = (usage.written_gprs | (1u16 << 4)) & all_g;
+    let flush_x = usage.written_xmms & all_x;
+    let rsp_bit = all_g & (1u16 << 4);
+
+    let is_full_xmm_kill = |m: Mnemonic| -> bool {
+        !matches!(
+            m,
+            Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Movlps | Mnemonic::Movhps
+            | Mnemonic::Movlpd | Mnemonic::Movhpd | Mnemonic::Pinsrb | Mnemonic::Pinsrw
+            | Mnemonic::Pinsrd | Mnemonic::Pinsrq | Mnemonic::Insertps
+            | Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd | Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss
+            | Mnemonic::Sqrtss | Mnemonic::Sqrtsd | Mnemonic::Rcpss | Mnemonic::Rsqrtss
+        )
+    };
+
+    let is_reg_barrier = |pc: u64, ins: &Instruction| -> bool {
+        if stop_pc != 0 && pc == stop_pc {
+            return true;
+        }
+        if ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() {
+            return true;
+        }
+        match ins.flow_control() {
+            FlowControl::IndirectBranch | FlowControl::Exception | FlowControl::Interrupt
+            | FlowControl::XbeginXabortXend => return true,
+            _ => {}
+        }
+        matches!(
+            ins.mnemonic(),
+            Mnemonic::Cpuid | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Syscall
+            | Mnemonic::Sysenter | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int
+            | Mnemonic::Fxsave | Mnemonic::Xsave | Mnemonic::Fxrstor | Mnemonic::Xrstor
+            | Mnemonic::Xgetbv | Mnemonic::Pushfq | Mnemonic::Popfq
+        )
+    };
+
+    let mut factory = InstructionInfoFactory::new();
+
+    // Per-instruction transfer: returns (reads_g, kills_g, reads_x, kills_x, is_call, is_barrier)
+    let mut insn_info = |pc: u64, ins: &Instruction| -> (u16, u16, u16, u16, bool, bool) {
+        if is_reg_barrier(pc, ins) {
+            return (all_g, 0, all_x, 0, false, true);
+        }
+        let is_call = matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
+        let m = ins.mnemonic();
+        let mut rg = 0u16;
+        let mut kg = 0u16;
+        let mut rx = 0u16;
+        let mut kx = 0u16;
+
+        let info = factory.info(ins);
+        for ur in info.used_registers() {
+            if let Some((idx, width, _)) = gpr_info(ur.register()) {
+                let bit = 1u16 << idx;
+                match ur.access() {
+                    OpAccess::Read | OpAccess::CondRead => {
+                        rg |= bit;
+                    }
+                    OpAccess::Write => {
+                        if width >= 4 && idx != 4 {
+                            kg |= bit;
+                        } else {
+                            // 8/16-bit write preserves upper bits -> reads old register value
+                            rg |= bit;
+                        }
+                    }
+                    OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondWrite => {
+                        rg |= bit;
+                    }
+                    _ => {}
+                }
+            } else if let Some(xidx) = xmm_index(ur.register()) {
+                let bit = 1u16 << xidx;
+                match ur.access() {
+                    OpAccess::Read | OpAccess::CondRead => {
+                        rx |= bit;
+                    }
+                    OpAccess::Write => {
+                        if is_full_xmm_kill(m) {
+                            kx |= bit;
+                        } else {
+                            rx |= bit;
+                        }
+                    }
+                    OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondWrite => {
+                        rx |= bit;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((idx, _, _)) = gpr_info(ins.memory_base()) {
+            rg |= 1u16 << idx;
+        }
+        if let Some((idx, _, _)) = gpr_info(ins.memory_index()) {
+            rg |= 1u16 << idx;
+        }
+        if matches!(m, Mnemonic::Blendvps | Mnemonic::Blendvpd | Mnemonic::Pblendvb) {
+            rx |= 1u16 << 0;
+        }
+        // Any register both read and killed in the same instruction is NOT killed before its own read.
+        kg &= !rg;
+        kx &= !rx;
+        (rg & all_g, kg & all_g, rx & all_x, kx & all_x, is_call, false)
+    };
+
+    struct RegBlk {
+        pcs: Vec<u64>,
+        succ: [Option<u64>; 2],
+        exits_to_flush: bool,
+        exits_all_live: bool,
+        // Summary of walking backwards through block:
+        // live_in = (live_out & !kill) | gen
+        gen_g: u16,
+        kill_g: u16,
+        gen_x: u16,
+        kill_x: u16,
+    }
+
+    let mut blk_map: HashMap<u64, usize> = HashMap::with_capacity(starts.len());
+    for (idx, &s) in starts.iter().enumerate() {
+        blk_map.insert(s, idx);
+    }
+
+    let mut blks: Vec<RegBlk> = Vec::with_capacity(starts.len());
+    for &start in &starts {
+        let mut pcs = Vec::new();
+        let mut pc = start;
+        let mut succ = [None, None];
+        let mut exits_to_flush = false;
+        let mut exits_all_live = true;
+        while let Some(ins) = decoded.instructions.get(&pc) {
+            if pc != start && blk_map.contains_key(&pc) {
+                succ[0] = Some(pc);
+                exits_all_live = false;
+                break;
+            }
+            pcs.push(pc);
+            match ins.flow_control() {
+                FlowControl::UnconditionalBranch => {
+                    let t = ins.near_branch_target();
+                    if blk_map.contains_key(&t) {
+                        succ[0] = Some(t);
+                        exits_all_live = false;
+                    } else {
+                        exits_to_flush = true;
+                        exits_all_live = false;
+                    }
+                    break;
+                }
+                FlowControl::ConditionalBranch => {
+                    let t = ins.near_branch_target();
+                    let f = ins.next_ip();
+                    if blk_map.contains_key(&t) && blk_map.contains_key(&f) {
+                        succ[0] = Some(t);
+                        succ[1] = Some(f);
+                        exits_all_live = false;
+                    }
+                    break;
+                }
+                FlowControl::Return => {
+                    exits_to_flush = true;
+                    exits_all_live = false;
+                    break;
+                }
+                FlowControl::Interrupt if ins.mnemonic() == Mnemonic::Int3 => {
+                    pc = ins.next_ip();
+                }
+                FlowControl::IndirectBranch | FlowControl::Exception
+                | FlowControl::Interrupt | FlowControl::XbeginXabortXend => {
+                    exits_all_live = true;
+                    break;
+                }
+                _ => {
+                    pc = ins.next_ip();
+                }
+            }
+        }
+        let mut gen_g = 0u16;
+        let mut kill_g = 0u16;
+        let mut gen_x = 0u16;
+        let mut kill_x = 0u16;
+        for &ipc in pcs.iter().rev() {
+            let ins = &decoded.instructions[&ipc];
+            let (rg, kg, rx, kx, is_call, is_bar) = insn_info(ipc, ins);
+            if is_bar {
+                gen_g = all_g;
+                kill_g = 0;
+                gen_x = all_x;
+                kill_x = 0;
+            } else if is_call {
+                // CALL flushes all written regs before calling, then reloads live regs after.
+                // Walking backwards across CALL: pre-call live = (post-call & !kill) | flush | rg
+                gen_g = (gen_g & !kg) | rg | flush_g;
+                kill_g = (kill_g | kg) & !(rg | flush_g);
+                gen_x = (gen_x & !kx) | rx | flush_x;
+                kill_x = (kill_x | kx) & !(rx | flush_x);
+            } else {
+                gen_g = (gen_g & !kg) | rg;
+                kill_g = (kill_g | kg) & !rg;
+                gen_x = (gen_x & !kx) | rx;
+                kill_x = (kill_x | kx) & !rx;
+            }
+        }
+        blks.push(RegBlk {
+            pcs,
+            succ,
+            exits_to_flush,
+            exits_all_live,
+            gen_g,
+            kill_g,
+            gen_x,
+            kill_x,
+        });
+    }
+
+    let n = blks.len();
+    let mut live_in_g = vec![0u16; n];
+    let mut live_in_x = vec![0u16; n];
+    let mut live_out_g = vec![0u16; n];
+    let mut live_out_x = vec![0u16; n];
+
+    let mut converged = false;
+    for _ in 0..64 {
+        let mut changed = false;
+        for i in (0..n).rev() {
+            let mut out_g = if blks[i].exits_all_live {
+                all_g
+            } else if blks[i].exits_to_flush {
+                flush_g
+            } else {
+                0u16
+            };
+            let mut out_x = if blks[i].exits_all_live {
+                all_x
+            } else if blks[i].exits_to_flush {
+                flush_x
+            } else {
+                0u16
+            };
+            for s in blks[i].succ.into_iter().flatten() {
+                if let Some(&si) = blk_map.get(&s) {
+                    out_g |= live_in_g[si];
+                    out_x |= live_in_x[si];
+                }
+            }
+            let in_g = (out_g & !blks[i].kill_g) | blks[i].gen_g;
+            let in_x = (out_x & !blks[i].kill_x) | blks[i].gen_x;
+            if out_g != live_out_g[i] || out_x != live_out_x[i]
+                || in_g != live_in_g[i] || in_x != live_in_x[i]
+            {
+                live_out_g[i] = out_g;
+                live_out_x[i] = out_x;
+                live_in_g[i] = in_g;
+                live_in_x[i] = in_x;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+
+    let mut result: HashMap<u64, (u16, u16)> = HashMap::new();
+    if !converged {
+        return result;
+    }
+
+    for (i, blk) in blks.iter().enumerate() {
+        let mut lg = live_out_g[i];
+        let mut lx = live_out_x[i];
+        for &ipc in blk.pcs.iter().rev() {
+            let ins = &decoded.instructions[&ipc];
+            let (rg, kg, rx, kx, is_call, is_bar) = insn_info(ipc, ins);
+            if is_call {
+                // Record exact registers live AFTER this CALL (always keep RSP).
+                result.insert(ipc, ((lg | rsp_bit) & all_g, lx & all_x));
+            }
+            if is_bar {
+                lg = all_g;
+                lx = all_x;
+            } else if is_call {
+                lg = (lg & !kg) | rg | flush_g;
+                lx = (lx & !kx) | rx | flush_x;
+            } else {
+                lg = (lg & !kg) | rg;
+                lx = (lx & !kx) | rx;
+            }
+        }
+    }
+    result
+}
+
 /// Relocatable compiled native machine code for a single guest function.
 /// Every external helper call is recorded as an exact 8-byte `Reloc::Abs8` slot
 /// so cached bytes on disk can be reloaded across ASLR restarts in O(relocs).
@@ -1121,6 +1434,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cur_blk_dirty_store: bool,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
     pub(crate) cur_live_flags: u32,
+    pub(crate) cur_post_call_gprs: u16,
+    pub(crate) cur_post_call_xmms: u16,
     pub(crate) usage: FunctionUsage,
     pub(crate) helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) direct_gvs: HashMap<u32, GlobalValue>,
@@ -1189,15 +1504,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn load_state_from_cpu_ex(&mut self, load_flags: bool) {
+        self.load_state_from_cpu_masked(self.usage.used_gprs, self.usage.used_xmms, load_flags);
+    }
+
+    pub(crate) fn load_state_from_cpu_masked(&mut self, gpr_mask: u16, xmm_mask: u16, load_flags: bool) {
         let mf = mf_trusted();
-        let used = self.usage.used_gprs;
+        let used = self.usage.used_gprs & gpr_mask;
         for i in 0..16 {
             if (used & (1u16 << i)) != 0 {
                 let v = self.b.ins().load(types::I64, mf, self.cpu, (i * 8) as i32);
                 self.b.def_var(self.regs[i], v);
             }
         }
-        let ux = self.usage.used_xmms;
+        let ux = self.usage.used_xmms & xmm_mask;
         if ux != 0 {
             let mfx = mf_xmm();
             for i in 0..16 {
@@ -1910,7 +2229,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
         let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
-        self.load_state_from_cpu_ex(reload_flags);
+        if self.identity_mem {
+            self.load_state_from_cpu_masked(self.cur_post_call_gprs, self.cur_post_call_xmms, reload_flags);
+        } else {
+            self.load_state_from_cpu_ex(reload_flags);
+        }
     }
 
     /// Perf #45: AOT direct-linked call for main-image constant targets.
@@ -1957,7 +2280,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
         let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
-        self.load_state_from_cpu_ex(reload_flags);
+        self.load_state_from_cpu_masked(self.cur_post_call_gprs, self.cur_post_call_xmms, reload_flags);
     }
 
     pub(crate) fn emit_poll_backedge(&mut self) {
@@ -4049,6 +4372,11 @@ pub fn compile_function_for_isa_with_tso(
     };
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
     let usage = compute_function_usage(decoded, &live_flags);
+    let post_call_live = if identity_mem {
+        compute_post_call_live_regs(decoded, &usage, stop_pc)
+    } else {
+        HashMap::new()
+    };
     let cc = CallConv::triple_default(isa.triple());
 
     let mut sig = Signature::new(cc);
@@ -4131,6 +4459,8 @@ pub fn compile_function_for_isa_with_tso(
             cur_blk_dirty_store: false,
             ro_ranges: decoded.ro_ranges.clone(),
             cur_live_flags: ALL_ARITH_FLAGS,
+            cur_post_call_gprs: usage.used_gprs,
+            cur_post_call_xmms: usage.used_xmms,
             usage,
             helper_gvs: [None; HELPER_COUNT],
             direct_gvs: HashMap::new(),
@@ -4203,6 +4533,12 @@ pub fn compile_function_for_isa_with_tso(
                 }
                 steps_in_blk += 1;
                 lower.cur_live_flags = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+                let (pc_g, pc_x) = post_call_live
+                    .get(&pc)
+                    .copied()
+                    .unwrap_or((lower.usage.used_gprs, lower.usage.used_xmms));
+                lower.cur_post_call_gprs = pc_g;
+                lower.cur_post_call_xmms = pc_x;
                 let ended = lower.lower_insn(ins, stop_pc)?;
                 if ended {
                     terminated = true;
@@ -4781,5 +5117,30 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{code:02x?} must stub-compile: {e}"));
             assert!(!compiled.bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn post_call_live_reg_pruning() {
+        // mov ecx, 1; mov edx, 2; call +0 (e8 00 00 00 00); mov ecx, 3; mov edx, 4; add eax, ecx; ret
+        let code: &[u8] = &[
+            0xB9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+            0xBA, 0x02, 0x00, 0x00, 0x00, // mov edx, 2
+            0xE8, 0x00, 0x00, 0x00, 0x00, // call +0 (pc = base + 10)
+            0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3 (kills RCX)
+            0xBA, 0x04, 0x00, 0x00, 0x00, // mov edx, 4 (kills RDX)
+            0x01, 0xC8,                   // add eax, ecx (reads RAX + RCX)
+            0xC3,                         // ret
+        ];
+        let decoded = decode_snippet(code);
+        let live_flags = compute_live_flags(&decoded, 0, true);
+        let usage = compute_function_usage(&decoded, &live_flags);
+        let pcl = compute_post_call_live_regs(&decoded, &usage, 0);
+        let call_pc = decoded.entry + 10;
+        let (lg, _lx) = pcl.get(&call_pc).copied().expect("call_pc must be present");
+        // RAX (bit 0) is read by `add eax, ecx` -> MUST stay live
+        assert_ne!(lg & (1 << 0), 0, "RAX must remain live after call");
+        // RCX (bit 1) and RDX (bit 2) are full-width overwritten before read/ret -> pruned!
+        assert_eq!(lg & (1 << 1), 0, "RCX should be pruned after call");
+        assert_eq!(lg & (1 << 2), 0, "RDX should be pruned after call");
     }
 }

@@ -1507,6 +1507,49 @@ static void fls_run_callbacks(CPU *c)
         }
 }
 
+/* Perf #48: lock-free active guest worker Linux TID table for multi-thread ADPF. */
+#define W64_MAX_WORKER_TIDS 32
+static _Atomic int32_t  g_worker_tids[W64_MAX_WORKER_TIDS];
+static _Atomic uint32_t g_worker_tids_gen;
+
+static void worker_tid_add(int32_t tid)
+{
+    if (tid <= 0) return;
+    for (int i = 0; i < W64_MAX_WORKER_TIDS; i++) {
+        int32_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_worker_tids[i], &expected, tid,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_fetch_add_explicit(&g_worker_tids_gen, 1u, memory_order_release);
+            return;
+        }
+    }
+}
+
+static void worker_tid_remove(int32_t tid)
+{
+    if (tid <= 0) return;
+    for (int i = 0; i < W64_MAX_WORKER_TIDS; i++) {
+        if (atomic_load_explicit(&g_worker_tids[i], memory_order_relaxed) == tid) {
+            atomic_store_explicit(&g_worker_tids[i], 0, memory_order_release);
+            atomic_fetch_add_explicit(&g_worker_tids_gen, 1u, memory_order_release);
+            return;
+        }
+    }
+}
+
+uint32_t w64_get_worker_tids(int32_t *out, uint32_t cap, uint32_t *out_gen)
+{
+    if (out_gen) *out_gen = atomic_load_explicit(&g_worker_tids_gen, memory_order_acquire);
+    if (!out || cap == 0) return 0;
+    uint32_t n = 0;
+    for (int i = 0; i < W64_MAX_WORKER_TIDS && n < cap; i++) {
+        int32_t tid = atomic_load_explicit(&g_worker_tids[i], memory_order_relaxed);
+        if (tid > 0) out[n++] = tid;
+    }
+    return n;
+}
+
 static void *thread_main(void *arg)
 {
     thr_t *t = arg;
@@ -1514,6 +1557,8 @@ static void *thread_main(void *arg)
     char tname[16];
     snprintf(tname, sizeof tname, "g_%llx", (unsigned long long)(t->start & 0xFFFFFFFFull));
     prctl(PR_SET_NAME, tname, 0, 0, 0);
+    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    worker_tid_add((int32_t)ktid);
     pthread_mutex_lock(&t->obj->mu);
     t->obj->linux_tid = ktid;
     int apply_nice = t->obj->has_nice;
@@ -1536,6 +1581,7 @@ static void *thread_main(void *arg)
     }
     fls_run_callbacks(c);
     w64_thread_detach();
+    worker_tid_remove((int32_t)ktid);
     pthread_mutex_lock(&t->obj->mu);
     t->obj->exited = 1;
     t->obj->code = t->exit_code;

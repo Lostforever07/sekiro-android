@@ -101,6 +101,7 @@ int  w64_run_entry(void);
 void w64_thread_attach(CPU *c);      /* TEB + TLS for the calling host thread */
 void w64_thread_detach(void);        /* free them again when a guest thread ends */
 uint64_t w64_thread_id(void);        /* guest thread id (TEB) */
+uint32_t w64_get_worker_tids(int32_t *out, uint32_t cap, uint32_t *out_gen); /* active guest worker Linux TIDs */
 
 /* ---- printf with Win64 argument passing (fmt.c): the remaining register/stack arguments of the
  * current host-function call, or a Win64 va_list (a pointer to consecutive 8-byte slots) ---- */
