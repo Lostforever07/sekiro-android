@@ -942,8 +942,15 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                         double wall_ms = (pt1 - p_wall0) / 150000.0;
                         double thr_ms = (t_now - p_thr0) / 150000.0;
                         double proc_ms = (p_now - p_proc0) / 150000.0;
-                        w64_log_error("[prof] 150f wall=%.1fms thr-cpu=%.1fms proc-cpu=%.1fms (%.2fx cores) | dir=%.1fk/f ind=%.1fk/f disp=%.1fk/f l1miss=%.1fk/f",
-                                wall_ms, thr_ms, proc_ms, wall_ms > 0.1 ? proc_ms / wall_ms : 0.0,
+                        long rss_mb = 0;
+                        if (FILE* sf = fopen("/proc/self/statm", "r")) {
+                            unsigned long sz_p = 0, res_p = 0;
+                            if (fscanf(sf, "%lu %lu", &sz_p, &res_p) == 2)
+                                rss_mb = (long)((res_p * (unsigned long)sysconf(_SC_PAGESIZE)) >> 20);
+                            fclose(sf);
+                        }
+                        w64_log_error("[prof] 150f wall=%.1fms thr-cpu=%.1fms proc-cpu=%.1fms (%.2fx cores) rss=%ldMB | dir=%.1fk/f ind=%.1fk/f disp=%.1fk/f l1miss=%.1fk/f",
+                                wall_ms, thr_ms, proc_ms, wall_ms > 0.1 ? proc_ms / wall_ms : 0.0, rss_mb,
                                 prof[0] / 150000.0, prof[1] / 150000.0, prof[2] / 150000.0, prof[3] / 150000.0);
                     }
                     p_wall0 = pt1; p_thr0 = t_now; p_proc0 = p_now;
@@ -968,7 +975,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     auto gm = (fn_get_mgr)dlsym(lib, "APerformanceHint_getManager");
                     auto cs = (fn_create)dlsym(lib, "APerformanceHint_createSession");
                     adpf_report = (fn_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
-                    static int64_t adpf_target_ns = 31000000LL;
+                    static int64_t adpf_target_ns = 25000000LL;
                     const char* fps_env = getenv("W64_FPS_CAP");
                     if (!fps_env || !*fps_env) fps_env = getenv("SOTTR_FPS");
                     if (fps_env && atoi(fps_env) >= 45) adpf_target_ns = 16666667LL;

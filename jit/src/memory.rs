@@ -44,9 +44,11 @@ pub enum HelperId {
     X87Op = 19,
     Unsupported = 20,
     CallNtDirect = 21,
+    NtTableSlots = 22,
+    FinishNtCallFast = 23,
 }
 
-pub const HELPER_COUNT: usize = 22;
+pub const HELPER_COUNT: usize = 24;
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -74,6 +76,8 @@ pub fn helper_address(id: u16) -> Option<u64> {
         19 => se_jit_x87_op as *const () as usize,
         20 => se_jit_unsupported as *const () as usize,
         21 => se_jit_call_nt_direct as *const () as usize,
+        22 => crate::nt_table_slots_ptr(),
+        23 => se_jit_finish_nt_call_fast as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -497,6 +501,12 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
 
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
+#[no_mangle]
+pub unsafe extern "C" fn se_jit_finish_nt_call_fast(c: *mut SeCpu, rc: u64, resume: u64) -> i32 {
+    (*c).call_depth += 1;
+    nt_finish_call(c, rc as i32, resume)
+}
+
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
     let cpu = &mut *c;
     if cpu.error != SE_OK {

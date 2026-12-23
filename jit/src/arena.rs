@@ -27,6 +27,7 @@ thread_local! {
     };
 }
 
+#[repr(C)]
 struct Slot {
     target: AtomicU64,
     fn_ptr: AtomicPtr<u8>,
@@ -52,6 +53,11 @@ impl CodeTable {
             gen: AtomicU64::new(1),
             fallback: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline(always)]
+    pub fn slots_ptr(&self) -> *const u8 {
+        self.slots.as_ptr() as *const u8
     }
 
     #[inline(always)]

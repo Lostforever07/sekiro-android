@@ -307,6 +307,10 @@ fn engine() -> &'static JitEngine {
     eng
 }
 
+pub(crate) fn nt_table_slots_ptr() -> usize {
+    engine().nt_table.slots_ptr() as usize
+}
+
 #[inline(always)]
 pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
     let p = ENGINE_PTR.load(std::sync::atomic::Ordering::Relaxed);
