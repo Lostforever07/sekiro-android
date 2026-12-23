@@ -975,14 +975,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     auto gm = (fn_get_mgr)dlsym(lib, "APerformanceHint_getManager");
                     auto cs = (fn_create)dlsym(lib, "APerformanceHint_createSession");
                     adpf_report = (fn_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
-                    static int64_t adpf_target_ns = 25000000LL;
-                    const char* fps_env = getenv("W64_FPS_CAP");
-                    if (!fps_env || !*fps_env) fps_env = getenv("SOTTR_FPS");
-                    if (fps_env && atoi(fps_env) >= 45) adpf_target_ns = 16666667LL;
                     if (gm && cs && adpf_report) {
                         void* mgr = gm();
-                        prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
-                        if (mgr) adpf_sess = cs(mgr, &tid, 1, adpf_target_ns);
+                        prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+                        if (mgr) adpf_sess = cs(mgr, &tid, 1, 28000000LL);
                     }
                 }
                 unsigned long big_mask = 0;
@@ -1014,51 +1010,12 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                         if (big_mask) sched_setaffinity(0, sizeof(set), &set);
                     }
                 }
-                char spath[64];
-                snprintf(spath, sizeof(spath), "/proc/self/task/%d/schedstat", tid);
-                static int sched_fd = -1;
-                static uint64_t prev_sched_ns = 0;
-                sched_fd = open(spath, O_RDONLY);
-                w64_log_error("[perf] render-tid=%d adpf=%s schedstat=%d big-mask=0x%lx",
-                              tid, adpf_sess ? "ok" : "null", sched_fd >= 0 ? 1 : 0, big_mask);
-                if (sched_fd >= 0) {
-                    char sbuf[96];
-                    ssize_t sn = pread(sched_fd, sbuf, sizeof(sbuf) - 1, 0);
-                    if (sn > 0) {
-                        sbuf[sn] = '\0';
-                        unsigned long long ex = 0, wt = 0;
-                        if (sscanf(sbuf, "%llu %llu", &ex, &wt) == 2) prev_sched_ns = ex + wt;
-                    }
-                }
+                w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx",
+                              tid, adpf_sess ? "ok" : "null", big_mask);
             }
             if (adpf_sess && adpf_report && prev_t && pt1 > prev_t) {
-                int64_t wall_ns = (int64_t)(pt1 - prev_t) * 1000LL;
-                int64_t dur_ns = wall_ns;
-                static int sched_fd_ref = -2;
-                static uint64_t last_sched_ns = 0;
-                if (sched_fd_ref == -2) {
-                    char spath[64];
-                    snprintf(spath, sizeof(spath), "/proc/self/task/%d/schedstat", (int)gettid());
-                    sched_fd_ref = open(spath, O_RDONLY);
-                }
-                if (sched_fd_ref >= 0) {
-                    char sbuf[96];
-                    ssize_t sn = pread(sched_fd_ref, sbuf, sizeof(sbuf) - 1, 0);
-                    if (sn > 0) {
-                        sbuf[sn] = '\0';
-                        unsigned long long ex = 0, wt = 0;
-                        if (sscanf(sbuf, "%llu %llu", &ex, &wt) == 2) {
-                            uint64_t cur = ex + wt;
-                            if (last_sched_ns > 0 && cur > last_sched_ns) {
-                                int64_t d = (int64_t)(cur - last_sched_ns);
-                                if (d > wall_ns) d = wall_ns;
-                                if (d >= 1000000LL) dur_ns = d;
-                            }
-                            last_sched_ns = cur;
-                        }
-                    }
-                }
-                if (dur_ns >= 1000000LL && dur_ns < 500000000LL) {
+                int64_t dur_ns = (int64_t)(pt1 - prev_t) * 1000LL;
+                if (dur_ns > 0 && dur_ns < 500000000LL) {
                     adpf_report(adpf_sess, dur_ns);
                 }
             }

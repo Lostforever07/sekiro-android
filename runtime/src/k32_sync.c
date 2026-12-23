@@ -1877,26 +1877,10 @@ static void w64_yield_backoff(void)
         nanosleep(&ts, NULL);
     }
 }
-static inline void w64_sleep_ms(uint32_t ms)
-{
-#ifdef __linux__
-    static _Thread_local int slack_ok = 0;
-    if (!slack_ok) { prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0); slack_ok = 1; }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t add_ns = (uint64_t)ms * 1000000ull;
-    ts.tv_sec += (time_t)(add_ns / 1000000000ull);
-    ts.tv_nsec += (long)(add_ns % 1000000000ull);
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
-#else
-    usleep((useconds_t)ms * 1000u);
-#endif
-}
 static void Sleep_(CPU *c)
 {
     uint32_t ms = AU(0);
-    if (ms == 0) w64_yield_backoff(); else w64_sleep_ms(ms);
+    if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000);
     RETV();
 }
 
@@ -1968,7 +1952,7 @@ static void InterlockedFlushSList_(CPU *c)
 static void QueryDepthSList_(CPU *c) { RET(rd16(A(0) + 8)); }
 
 /* ------------------------------------------------------------------ more waiting */
-static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); if (ms == 0) w64_yield_backoff(); else w64_sleep_ms(ms); RET(0); }
+static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000u); RET(0); }
 static void SwitchToThread_(CPU *c) { w64_yield_backoff(); RET(1); }
 static void WaitForMultipleObjectsEx_(CPU *c)
 {
@@ -2249,33 +2233,10 @@ static uint64_t filetime_now(void)
 /* 10 MHz ticks since process start, offset by one hour like a freshly booted PC */
 uint64_t w64_qpc(void)
 {
-#if defined(__aarch64__)
-    static _Atomic uint64_t s_freq = 0;
-    static _Atomic uint64_t s_t0 = 0;
-    uint64_t freq = atomic_load_explicit(&s_freq, memory_order_relaxed);
-    if (__builtin_expect(!freq, 0)) {
-        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (!freq) freq = 19200000ull;
-        atomic_store_explicit(&s_freq, freq, memory_order_relaxed);
-    }
-    uint64_t cnt;
-    __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) :: "memory");
-    uint64_t t0 = atomic_load_explicit(&s_t0, memory_order_relaxed);
-    if (__builtin_expect(!t0, 0)) {
-        uint64_t zero = 0;
-        if (atomic_compare_exchange_strong_explicit(&s_t0, &zero, cnt, memory_order_relaxed, memory_order_relaxed))
-            t0 = cnt;
-        else
-            t0 = zero;
-    }
-    uint64_t delta = (cnt >= t0) ? (cnt - t0) : 0;
-    return (uint64_t)(((__uint128_t)delta * 10000000ull) / freq) + 36000000000ull;
-#else
     static uint64_t t0;
     uint64_t n = w64_now_ns();
     if (!t0) t0 = n;
     return (n - t0) / 100 + 36000000000ull;
-#endif
 }
 static void QueryPerformanceCounter_(CPU *c) { wr64(A(0), w64_qpc()); RET(1); }
 static void QueryPerformanceFrequency_(CPU *c) { wr64(A(0), 10000000ull); RET(1); }
