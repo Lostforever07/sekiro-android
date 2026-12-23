@@ -1359,7 +1359,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
                 let need_align_chk = fn_va >= 0x180000000
-                    || matches!(fn_va, 0x142387f70 | 0x141b646f0 | 0x1414306a0 | 0x14011f510);
+                    || matches!(fn_va, 0x142387f70 | 0x141b646f0 | 0x1414306a0 | 0x14011f510 | 0x141c95750);
                 if size == 1 || _known_aligned || !need_align_chk {
                     // Bare LDAR/LDAPR for sekiro.exe: hardware LSE2 handles unaligned within 16B;
                     // android_main.c SIGBUS handler emulates rare 16B-crossing faults.
@@ -1778,100 +1778,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
-        self.emit_call_const_opt(target, None, resume_pc, direct_code_call);
-    }
-
-    pub(crate) fn emit_call_const_opt(
-        &mut self,
-        target: Value,
-        const_target: Option<u64>,
-        resume_pc: u64,
-        direct_code_call: bool,
-    ) {
         self.flush_blk_tso_store();
         self.flush_state_for_call_or_ret();
-        let res = self.b.ins().iconst(types::I64, resume_pc as i64);
-        if self.identity_mem {
-            // Perf #44: Inline lock-free CodeTable fast-path CALL (skips trampoline + TLS on 1-probe non-EH hits).
-            let table_base = self.helper_ptr(HelperId::NtTableSlots);
-            let slot_addr = if let Some(t) = const_target {
-                let off = (((t.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 44) << 4) as i64;
-                self.b.ins().iadd_imm(table_base, off)
+        let id = if self.identity_mem {
+            if direct_code_call {
+                HelperId::CallNtDirect
             } else {
-                let mul_k = self.b.ins().iconst(types::I64, 0x9E37_79B9_7F4A_7C15u64 as i64);
-                let h = self.b.ins().imul(target, mul_k);
-                let idx = self.b.ins().ushr_imm(h, 44);
-                let off = self.b.ins().ishl_imm(idx, 4);
-                self.b.ins().iadd(table_base, off)
-            };
-            let mf = mf_trusted();
-            let slot_target = self.b.ins().load(types::I64, mf, slot_addr, 0);
-            let slot_fn = self.b.ins().load(types::I64, mf, slot_addr, 8);
-            let eq_t = self.b.ins().icmp(IntCC::Equal, slot_target, target);
-            let eh_bit = self.and_imm(slot_fn, 1);
-            let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
-            let non_null = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
-            let hit1 = self.b.ins().band(eq_t, no_eh);
-            let fast_ok = self.b.ins().band(hit1, non_null);
-
-            let fast_blk = self.b.create_block();
-            let slow_blk = self.b.create_block();
-            let finish_blk = self.b.create_block();
-            let ok_blk = self.b.create_block();
-            let err_blk = self.b.create_block();
-            self.b.set_cold_block(slow_blk);
-            self.b.set_cold_block(finish_blk);
-            self.b.set_cold_block(err_blk);
-            self.b.append_block_param(finish_blk, types::I32);
-            self.b.append_block_param(err_blk, types::I32);
-
-            self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-
-            self.b.switch_to_block(fast_blk);
-            self.b.seal_block(fast_blk);
-            let rsp = self.b.ins().load(types::I64, mf, self.cpu, 32);
-            let nrsp = self.b.ins().iadd_imm(rsp, -8);
-            self.b.ins().store(mf, nrsp, self.cpu, 32);
-            self.b.ins().store(MachMemFlags::new(), res, nrsp, 0);
-            let fcall = self.b.ins().call_indirect(self.sig_cpu_i32, slot_fn, &[self.cpu]);
-            let frc = self.b.inst_results(fcall)[0];
-            let rip = self.b.ins().load(types::I64, mf, self.cpu, 128);
-            let ok_rc = self.b.ins().icmp_imm(IntCC::Equal, frc, SE_OK as i64);
-            let ok_rip = self.b.ins().icmp_imm(IntCC::Equal, rip, resume_pc as i64);
-            let ret_ok = self.b.ins().band(ok_rc, ok_rip);
-            self.b.ins().brif(ret_ok, ok_blk, &[], finish_blk, &[frc.into()]);
-
-            self.b.switch_to_block(finish_blk);
-            self.b.seal_block(finish_blk);
-            let fin_rc = self.b.block_params(finish_blk)[0];
-            let fin_rc64 = self.b.ins().sextend(types::I64, fin_rc);
-            let fin_fn = self.helper_ptr(HelperId::FinishNtCallFast);
-            let fin_call = self.b.ins().call_indirect(self.sig_call_guest, fin_fn, &[self.cpu, fin_rc64, res]);
-            let fin_out = self.b.inst_results(fin_call)[0];
-            let fin_ok = self.b.ins().icmp_imm(IntCC::Equal, fin_out, SE_OK as i64);
-            self.b.ins().brif(fin_ok, ok_blk, &[], err_blk, &[fin_out.into()]);
-
-            self.b.switch_to_block(slow_blk);
-            self.b.seal_block(slow_blk);
-            let id = if direct_code_call { HelperId::CallNtDirect } else { HelperId::CallNtGuest };
-            let slow_fn = self.helper_ptr(id);
-            let scall = self.b.ins().call_indirect(self.sig_call_guest, slow_fn, &[self.cpu, target, res]);
-            let src = self.b.inst_results(scall)[0];
-            let slow_ok = self.b.ins().icmp_imm(IntCC::Equal, src, SE_OK as i64);
-            self.b.ins().brif(slow_ok, ok_blk, &[], err_blk, &[src.into()]);
-
-            self.b.switch_to_block(err_blk);
-            self.b.seal_block(err_blk);
-            let erc = self.b.block_params(err_blk)[0];
-            self.b.ins().return_(&[erc]);
-
-            self.b.switch_to_block(ok_blk);
-            self.b.seal_block(ok_blk);
-            let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
-            self.load_state_from_cpu_ex(reload_flags);
-            return;
-        }
-        let fn_addr = self.helper_ptr(HelperId::CallGuest);
+                HelperId::CallNtGuest
+            }
+        } else {
+            HelperId::CallGuest
+        };
+        let fn_addr = self.helper_ptr(id);
+        let res = self.b.ins().iconst(types::I64, resume_pc as i64);
         let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
         let rc = self.b.inst_results(call)[0];
         let ok_blk = self.b.create_block();
@@ -1884,7 +1803,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.seal_block(err_blk);
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
-        self.load_state_from_cpu_ex(true);
+        let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
+        self.load_state_from_cpu_ex(reload_flags);
     }
 
     pub(crate) fn emit_poll_backedge(&mut self) {
@@ -3071,7 +2991,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
                     let tv = self.b.ins().iconst(types::I64, t as i64);
-                    self.emit_call_const_opt(tv, Some(t), next_pc, (0x14000_0000..0x20000_0000).contains(&t));
+                    self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
                 } else {
                     let tv = self.read_op(ins, 0, 8);
                     self.emit_call_ex(tv, next_pc, false);
