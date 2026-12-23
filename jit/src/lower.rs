@@ -719,6 +719,7 @@ pub fn patch_relocs(bytes: &mut [u8], relocs: &[(u32, u16)]) -> Result<(), Strin
 
 /// Patch all 8-byte helper slots in `bytes`, excluding both helper and direct-call slots from LDAPR rewrite.
 pub fn patch_relocs_ex(bytes: &mut [u8], relocs: &[(u32, u16)], direct_calls: &[(u32, u32)]) -> Result<(), String> {
+    let _ = direct_calls;
     #[cfg(target_arch = "aarch64")]
     if host_has_lrcpc() {
         let n = rewrite_ldar_to_ldapr(bytes, relocs, direct_calls);
@@ -4207,7 +4208,7 @@ mod tests {
             0x0102_0304,   // shuffle-mask-shaped constant
         ];
         let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, &[(20, 0)]), 4);
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, &[(20, 0)], &[]), 4);
         let out: Vec<u32> = bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
@@ -4226,7 +4227,7 @@ mod tests {
             ]
         );
         // Idempotent: LDAPR words never re-match.
-        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, &[(20, 0)]), 0);
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, &[(20, 0)], &[]), 0);
     }
 
 
