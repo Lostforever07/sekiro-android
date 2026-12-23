@@ -1018,7 +1018,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             int fg_on = (fg_env && atoi(fg_env) > 0);
             const char *og_env = getenv("W64_OPT_GFX");
             int opt_gfx = (!og_env || atoi(og_env) != 0);
-            setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
+            setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
             setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", 0);
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"

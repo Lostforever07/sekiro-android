@@ -1032,6 +1032,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) arm_tso_mode: u32,
     pub(crate) is_sync_func: bool,
     pub(crate) cur_blk_is_spin: bool,
+    pub(crate) cur_blk_dirty_store: bool,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
     pub(crate) cur_live_flags: u32,
     pub(crate) usage: FunctionUsage,
@@ -1435,8 +1436,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     _ => unreachable!(),
                 };
                 if size == 1 || _known_aligned {
-                    // Always keep alignment check on non-byte STLR to prevent SIGBUS storms on sekiro.exe.
+                    // Single-instruction STLR: byte stores and compile-time aligned RIP-relative globals never SIGBUS.
                     self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
+                    return;
+                }
+                if self.arm_tso_mode == 2 && !self.is_sync_func && !self.cur_blk_is_spin {
+                    // Perf #42: Plain STR (0 branches, 0 extra blocks, 0 SIGBUS) + batched DMB ISH at block exit/CALL/RET.
+                    self.b.ins().store(MachMemFlags::new(), v_ty, addr, 0);
+                    self.cur_blk_dirty_store = true;
                     return;
                 }
                 let mask_v = self.and_imm(addr, (size - 1) as u64);
@@ -1746,7 +1753,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         })
     }
 
+    #[inline]
+    pub(crate) fn flush_blk_tso_store(&mut self) {
+        if self.cur_blk_dirty_store {
+            self.b.ins().fence();
+            self.cur_blk_dirty_store = false;
+        }
+    }
+
     pub(crate) fn emit_tail(&mut self, target: Value) {
+        self.flush_blk_tso_store();
         self.flush_state_to_cpu();
         if self.identity_mem {
             // Fast inline tail return: c->rip = target; return SE_TAIL_PENDING (0 helper call, 0 reloc!).
@@ -1762,6 +1778,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
+        self.flush_blk_tso_store();
         self.flush_state_for_call_or_ret();
         let id = if self.identity_mem {
             if direct_code_call {
@@ -1824,6 +1841,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn emit_cond_branch(&mut self, taken: Value, target: u64, next_pc: u64, pc: u64) {
+        self.flush_blk_tso_store();
         if target <= pc {
             self.emit_poll_backedge();
         }
@@ -2950,6 +2968,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Jmp => {
+                self.flush_blk_tso_store();
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let target = ins.near_branch_target();
                     if target <= pc {
@@ -2981,6 +3000,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Ret => {
+                self.flush_blk_tso_store();
                 let rsp = self.b.use_var(self.regs[4]);
                 let ra = self.mem_load(rsp, 8);
                 let pop_extra = if ins.op_count() == 1 { ins.immediate16() as i64 } else { 0 };
@@ -3946,6 +3966,7 @@ pub fn compile_function_for_isa_with_tso(
             arm_tso_mode: tso_mode,
             is_sync_func,
             cur_blk_is_spin: false,
+            cur_blk_dirty_store: false,
             ro_ranges: decoded.ro_ranges.clone(),
             cur_live_flags: ALL_ARITH_FLAGS,
             usage,
@@ -3979,6 +4000,7 @@ pub fn compile_function_for_isa_with_tso(
             let blk = lower.blocks[&start_pc];
             lower.b.switch_to_block(blk);
             lower.cur_blk_is_spin = spin_blocks.contains(&start_pc);
+            lower.cur_blk_dirty_store = false;
 
             let mut pc = start_pc;
             let mut terminated = false;
@@ -3987,6 +4009,7 @@ pub fn compile_function_for_isa_with_tso(
             while let Some(ins) = decoded.instructions.get(&pc) {
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
                     // Fallthrough into next basic block
+                    lower.flush_blk_tso_store();
                     let next_blk = lower.blocks[&pc];
                     if !identity_mem && steps_in_blk > 0 {
                         let s = lower.b.ins().load(types::I64, mf_trusted(), lower.cpu, 424);
