@@ -17,6 +17,12 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <signal.h>
+#include <time.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <ucontext.h>
+#endif
 
 int hp_native_classify(void *self, uint64_t fn);                       /* gfx/hp_d3d11.cpp */
 int32_t hp_native_desc_call(int kind, void *self, uint64_t fn, void *out);
@@ -26,7 +32,8 @@ int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, c
                                uint32_t sdk, void **device, void *level, void **context);
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 
-enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16 };
+enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_IB, NK_STATE_CLEAR, NK_STATE_EXEC_CL };
 
 /* ---- the native images: code ranges (call targets), whole ranges (vtables) ----
  * dxvk-modern-v2 (adapted from ROTTR; its CI #36 device crash):
@@ -181,6 +188,233 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
+/* Perf #51: Per-frame D3D11 immediate-context redundant state filter.
+ * Only active on the immediate context (g_imm_ctx), invalidated on ClearState,
+ * ExecuteCommandList, and every Present so bound objects stay AddRef'd by DXVK
+ * for the entire cached lifetime. Zero visual change. */
+static _Atomic(void *) g_d3d11_imm_ctx = NULL;
+typedef struct {
+    uint32_t valid;
+    uint32_t topo;
+    uint32_t stencil_ref;
+    uint32_t ib_fmt;
+    uint32_t ib_off;
+    uint64_t vs, ps, il, rs, dss, ib;
+    uint64_t hits, total;
+} d3d_sc_t;
+static __thread d3d_sc_t t_d3d_sc;
+static _Atomic uint64_t g_sc_hits = 0;
+static _Atomic uint64_t g_sc_total = 0;
+
+void w64_native_set_imm_ctx(void *ctx)
+{
+    atomic_store_explicit(&g_d3d11_imm_ctx, ctx, memory_order_release);
+}
+
+void w64_native_on_present(void)
+{
+    t_d3d_sc.valid = 0;
+    if (t_d3d_sc.total) {
+        atomic_fetch_add_explicit(&g_sc_hits, t_d3d_sc.hits, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_sc_total, t_d3d_sc.total, memory_order_relaxed);
+        t_d3d_sc.hits = 0;
+        t_d3d_sc.total = 0;
+    }
+}
+
+static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t fn, uint64_t *rax_out)
+{
+    void *imm = atomic_load_explicit(&g_d3d11_imm_ctx, memory_order_relaxed);
+    if (__builtin_expect(imm != NULL && (void *)(uintptr_t)a0 == imm, 1)) {
+        d3d_sc_t *sc = &t_d3d_sc;
+        if (kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL) {
+            sc->valid = 0;
+            *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
+            return 1;
+        }
+        if (!sc->valid) {
+            sc->vs = sc->ps = sc->il = sc->rs = sc->dss = sc->ib = ~0ull;
+            sc->topo = ~0u;
+            sc->stencil_ref = ~0u;
+            sc->ib_fmt = ~0u;
+            sc->ib_off = ~0u;
+            sc->valid = 1;
+        }
+        sc->total++;
+        switch (kind) {
+        case NK_STATE_VS:
+            if ((uint32_t)a3 == 0) {
+                if (sc->vs == a1) { sc->hits++; *rax_out = 0; return 1; }
+                sc->vs = a1;
+            } else {
+                sc->vs = ~0ull;
+            }
+            break;
+        case NK_STATE_PS:
+            if ((uint32_t)a3 == 0) {
+                if (sc->ps == a1) { sc->hits++; *rax_out = 0; return 1; }
+                sc->ps = a1;
+            } else {
+                sc->ps = ~0ull;
+            }
+            break;
+        case NK_STATE_IL:
+            if (sc->il == a1) { sc->hits++; *rax_out = 0; return 1; }
+            sc->il = a1;
+            break;
+        case NK_STATE_TOPO:
+            if (sc->topo == (uint32_t)a1) { sc->hits++; *rax_out = 0; return 1; }
+            sc->topo = (uint32_t)a1;
+            break;
+        case NK_STATE_RS:
+            if (sc->rs == a1) { sc->hits++; *rax_out = 0; return 1; }
+            sc->rs = a1;
+            break;
+        case NK_STATE_DS:
+            if (sc->dss == a1 && sc->stencil_ref == (uint32_t)a2) { sc->hits++; *rax_out = 0; return 1; }
+            sc->dss = a1;
+            sc->stencil_ref = (uint32_t)a2;
+            break;
+        case NK_STATE_IB:
+            if (sc->ib == a1 && sc->ib_fmt == (uint32_t)a2 && sc->ib_off == (uint32_t)a3) { sc->hits++; *rax_out = 0; return 1; }
+            sc->ib = a1;
+            sc->ib_fmt = (uint32_t)a2;
+            sc->ib_off = (uint32_t)a3;
+            break;
+        default:
+            break;
+        }
+    }
+    *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
+    return 1;
+}
+
+/* Perf #51: Zero-overhead 200Hz render-tid CPU-time PC sampler (Android ARM64).
+ * Signal handler does only a single atomic ring store (100% async-signal-safe).
+ * Every 600 frames on Present, drains samples and prints top guest RVAs + native symbols. */
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define PROF_RING_SZ 4096u
+static uintptr_t g_prof_ring[PROF_RING_SZ];
+static _Atomic uint32_t g_prof_wr = 0;
+static uint32_t g_prof_rd = 0;
+static int g_prof_started = 0;
+
+static void on_prof_sig(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig; (void)si;
+    if (!uc) return;
+    uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.pc;
+    uint32_t idx = atomic_fetch_add_explicit(&g_prof_wr, 1u, memory_order_relaxed);
+    g_prof_ring[idx & (PROF_RING_SZ - 1u)] = pc;
+}
+
+void w64_prof_start_render_tid(int tid)
+{
+    if (g_prof_started || tid <= 0) return;
+    g_prof_started = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_prof_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    if (sigaction(SIGPROF, &sa, NULL) != 0) return;
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGPROF;
+#ifdef sigev_notify_thread_id
+    sev.sigev_notify_thread_id = tid;
+#else
+    sev._sigev_un._tid = tid;
+#endif
+    timer_t tmr;
+    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &tmr) == 0) {
+        struct itimerspec its;
+        its.it_interval.tv_sec = 0;
+        its.it_interval.tv_nsec = 5000000; /* 5ms CPU time = 200Hz */
+        its.it_value = its.it_interval;
+        timer_settime(tmr, 0, &its, NULL);
+    }
+}
+
+void w64_prof_dump_and_reset(void)
+{
+    uint64_t sh = atomic_exchange_explicit(&g_sc_hits, 0, memory_order_relaxed);
+    uint64_t st = atomic_exchange_explicit(&g_sc_total, 0, memory_order_relaxed);
+    if (st > 0) {
+        w64_log_error("[perf51] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
+                      (unsigned long long)sh, (unsigned long long)st, 100.0 * (double)sh / (double)st);
+    }
+    uint32_t wr = atomic_load_explicit(&g_prof_wr, memory_order_acquire);
+    uint32_t rd = g_prof_rd;
+    if (wr - rd > PROF_RING_SZ) rd = wr - PROF_RING_SZ;
+    uint32_t n = wr - rd;
+    g_prof_rd = wr;
+    if (n < 20) return;
+
+    typedef struct { uint64_t key; uint32_t cnt; } pbucket_t;
+    pbucket_t aot_b[64]; uint32_t naot_b = 0;
+    pbucket_t nat_b[64]; uint32_t nnat_b = 0;
+    uint32_t n_aot = 0, n_nat = 0;
+
+#ifdef W64_LAZY_JIT
+    extern uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
+#endif
+    for (uint32_t i = 0; i < n; i++) {
+        uintptr_t pc = g_prof_ring[(rd + i) & (PROF_RING_SZ - 1u)];
+        uint64_t gva = 0;
+        size_t goff = 0;
+#ifdef W64_LAZY_JIT
+        gva = w64_jit_lookup_host_pc((size_t)pc, &goff);
+#endif
+        if (gva) {
+            n_aot++;
+            uint32_t j = 0;
+            for (; j < naot_b; j++) if (aot_b[j].key == gva) { aot_b[j].cnt++; break; }
+            if (j == naot_b && naot_b < 64) { aot_b[naot_b].key = gva; aot_b[naot_b].cnt = 1; naot_b++; }
+        } else {
+            n_nat++;
+            Dl_info dli; memset(&dli, 0, sizeof dli);
+            uint64_t k = (dladdr((void *)pc, &dli) && dli.dli_saddr) ? (uint64_t)(uintptr_t)dli.dli_saddr : (uint64_t)(pc & ~0xFFFull);
+            uint32_t j = 0;
+            for (; j < nnat_b; j++) if (nat_b[j].key == k) { nat_b[j].cnt++; break; }
+            if (j == nnat_b && nnat_b < 64) { nat_b[nnat_b].key = k; nat_b[nnat_b].cnt = 1; nnat_b++; }
+        }
+    }
+    /* Selection sort top 8 aot and top 4 native */
+    for (uint32_t i = 0; i < naot_b && i < 8; i++) {
+        uint32_t mx = i;
+        for (uint32_t j = i + 1; j < naot_b; j++) if (aot_b[j].cnt > aot_b[mx].cnt) mx = j;
+        if (mx != i) { pbucket_t t = aot_b[i]; aot_b[i] = aot_b[mx]; aot_b[mx] = t; }
+    }
+    for (uint32_t i = 0; i < nnat_b && i < 4; i++) {
+        uint32_t mx = i;
+        for (uint32_t j = i + 1; j < nnat_b; j++) if (nat_b[j].cnt > nat_b[mx].cnt) mx = j;
+        if (mx != i) { pbucket_t t = nat_b[i]; nat_b[i] = nat_b[mx]; nat_b[mx] = t; }
+    }
+    char aot_s[384] = "", nat_s[384] = "";
+    size_t ao = 0, no = 0;
+    for (uint32_t i = 0; i < naot_b && i < 8 && ao + 32 < sizeof aot_s; i++) {
+        uint64_t rva = (aot_b[i].key >= w64_image_base) ? (aot_b[i].key - w64_image_base) : aot_b[i].key;
+        ao += (size_t)snprintf(aot_s + ao, sizeof aot_s - ao, "%s0x%llx(%.1f%%)",
+                               i ? " " : "", (unsigned long long)rva, 100.0 * (double)aot_b[i].cnt / (double)n);
+    }
+    for (uint32_t i = 0; i < nnat_b && i < 4 && no + 48 < sizeof nat_s; i++) {
+        Dl_info dli; memset(&dli, 0, sizeof dli);
+        const char *nm = (dladdr((void *)(uintptr_t)nat_b[i].key, &dli) && dli.dli_sname) ? dli.dli_sname
+                       : (dli.dli_fname ? dli.dli_fname : "?");
+        const char *sl = strrchr(nm, '/');
+        if (sl) nm = sl + 1;
+        no += (size_t)snprintf(nat_s + no, sizeof nat_s - no, "%s%.28s(%.1f%%)",
+                               i ? " " : "", nm, 100.0 * (double)nat_b[i].cnt / (double)n);
+    }
+    w64_log_error("[prof-hot] n=%u aot=%.1f%% nat=%.1f%% | aot: %s | nat: %s",
+                  n, 100.0 * (double)n_aot / (double)n, 100.0 * (double)n_nat / (double)n, aot_s, nat_s);
+}
+#else
+void w64_prof_start_render_tid(int tid) { (void)tid; }
+void w64_prof_dump_and_reset(void) {}
+#endif
+
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8 / NK_CLEAR_DSV),
  * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls.
  * Perf #50: probe TLS t_kcache FIRST (only verified native COM fn pointers are ever inserted),
@@ -208,6 +442,11 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         r[4] += 8;
         return 1;
     }
+    if (__builtin_expect(kind >= NK_STATE_VS && kind <= NK_STATE_EXEC_CL, 0)) {
+        w64_d3d_state_call(kind, r[1], r[2], r[8], r[9], fn, &r[0]);
+        r[4] += 8;
+        return 1;
+    }
     if (__builtin_expect(kind == NK_REG8, 0)) {
         uint64_t sp = r[4];
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
@@ -232,6 +471,11 @@ void w64_native_call(CPU *c, uint64_t fn)
     int kind = kind_of(c, fn);
     if (__builtin_expect(kind == NK_REG4, 1)) {
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
+        c->rsp += 8;
+        return;
+    }
+    if (__builtin_expect(kind >= NK_STATE_VS && kind <= NK_STATE_EXEC_CL, 0)) {
+        w64_d3d_state_call(kind, c->rcx, c->rdx, c->r8, c->r9, fn, &c->rax);
         c->rsp += 8;
         return;
     }

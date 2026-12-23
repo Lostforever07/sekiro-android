@@ -1007,10 +1007,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.invariantPosition = False\n"
                 "dxgi.maxFrameLatency = 2\n"
                 "dxvk.numCompilerThreads = 2\n"
-                "dxvk.trackPipelineLifetime = True\n");
+                "dxvk.trackPipelineLifetime = %s\n",
+                low_ram0 ? "True" : "False");
             if (opt_gfx) {
                 fprintf(cf,
                     "d3d11.cachedDynamicResources = a\n"
+                    "d3d11.constantBufferRangeCheck = False\n"
                     "d3d11.relaxedBarriers = True\n"
                     "d3d11.relaxedGraphicsBarriers = True\n"
                     "dxvk.enableMemoryDefrag = False\n"

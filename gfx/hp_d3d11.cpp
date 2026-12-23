@@ -46,9 +46,17 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMOD
     const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
+extern "C" {
+void w64_native_set_imm_ctx(void* ctx);
+void w64_native_on_present(void);
+void w64_prof_start_render_tid(int tid);
+void w64_prof_dump_and_reset(void);
+}
+
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
-       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF };
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_IB, NK_STATE_CLEAR, NK_STATE_EXEC_CL };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -524,24 +532,24 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     static const Slot ctx_fast[] = {
         { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetShaderResources), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::PSSetShader), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::PSSetShader), NK_STATE_PS },
         { vidx(&ID3D11DeviceContext::PSSetSamplers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::VSSetShader), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::VSSetShader), NK_STATE_VS },
         { vidx(&ID3D11DeviceContext::DrawIndexed), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Draw), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Unmap), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_STATE_IL },
+        { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_STATE_IB },
         { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetShader), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_STATE_TOPO },
         { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::VSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::OMSetRenderTargets), NK_REG4 },
         { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::RSSetState), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_STATE_DS },
+        { vidx(&ID3D11DeviceContext::RSSetState), NK_STATE_RS },
         { vidx(&ID3D11DeviceContext::RSSetViewports), NK_REG4 },
         { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_REG4 },
         { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_REG4 },
@@ -566,7 +574,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::DrawInstancedIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DispatchIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::FinishCommandList), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::ExecuteCommandList), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::ExecuteCommandList), NK_STATE_EXEC_CL },
         { vidx(&ID3D11DeviceContext1::DiscardView), NK_REG4 },
         { vidx(&ID3D11DeviceContext1::DiscardResource), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Begin), NK_REG4 },
@@ -574,7 +582,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::ClearUnorderedAccessViewUint), NK_REG4 },
         { vidx(&ID3D11DeviceContext::ClearUnorderedAccessViewFloat), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GenerateMips), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::ClearState), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::ClearState), NK_STATE_CLEAR },
         { vidx(&ID3D11DeviceContext::SetPredication), NK_REG4 },
         { vidx(&ID3D11DeviceContext::SOSetTargets), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyStructureCount), NK_REG4 },
@@ -714,6 +722,7 @@ extern "C" int32_t hp_d3d11_create_device(void* adapter, uint32_t driver, uint32
                                    reinterpret_cast<ID3D11DeviceContext**>(context));
     unsigned fl = 0;
     if (device && *device) fl = static_cast<ID3D11Device*>(*device)->GetFeatureLevel();
+    if (SUCCEEDED(hr) && context && *context) w64_native_set_imm_ctx(*context);
     w64_log("[d3d11] D3D11CreateDevice(adapter %p, driver %u, flags %#x, %u levels) -> %#x, feature level %#x",
             adapter, driver, flags, nlevels, unsigned(hr), fl);
     // FAILED, not hr != 0: a no-output feature-level probe is
@@ -1020,6 +1029,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 }
                 w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx",
                               tid, adpf_sess ? "ok" : "null", big_mask);
+                w64_prof_start_render_tid(tid);
             }
             /* Perf #48: keep active guest worker TIDs registered in ADPF session so DVFS
              * boosts Sekiro worker cores alongside the render thread (closes wall - thr-cpu gap). */
@@ -1082,9 +1092,11 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
           if (hr == S_OK && ++ok == 1)
               w64_log_error("[dxgi] proof-v2 first-ok-present after=%.2fs presents=%lu",
                             (now - t_first) / 1e9, n);
+          w64_native_on_present();
           if (hr == S_OK && ok && ok % 600 == 0) {
               w64_log_error("[dxgi] proof-v2 summary ok=%lu presents=%lu bad=%lu window-fps=%.1f",
                             ok, n, bad, now > t_win ? 600.0 / ((now - t_win) / 1e9) : 0.0);
+              w64_prof_dump_and_reset();
               t_win = now;
           }
           /* Perf #48: When SHADOWS is turned OFF (W64_GFX_SHADOW_LOW=1), disable Sekiro's
