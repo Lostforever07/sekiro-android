@@ -517,6 +517,16 @@ pub unsafe extern "C" fn se_jit_call_nt_direct_pushed(c: *mut SeCpu, target: u64
     nt_dispatch_one(c, target, 0, cpu.r[4])
 }
 
+/// Perf #46: direct-linked EH call helper (caller already pushed `resume` and
+/// resolved `func` at AOT link time, bypassing L1_CACHE / CodeTable lookup).
+#[no_mangle]
+pub unsafe extern "C" fn se_jit_call_eh_direct(c: *mut SeCpu, target: u64, func: SeNtFn64) -> i32 {
+    if (*c).error != SE_OK {
+        return (*c).error;
+    }
+    invoke_jit(c, target, func, true)
+}
+
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {

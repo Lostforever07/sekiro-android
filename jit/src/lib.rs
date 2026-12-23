@@ -76,47 +76,89 @@ impl JitEngine {
         }
     }
 
-    fn resolve_direct_target(&self, target_va: u64) -> Result<(u64, bool), String> {
-        if let Some((func, false)) = self.nt_table.get_tagged(target_va) {
-            return Ok((func as usize as u64, true));
+    fn build_direct_stub(target_va: u64, eh_func: Option<SeNtFn64>) -> Vec<u8> {
+        if let Some(func) = eh_func {
+            let func_addr = func as usize as u64;
+            let helper = crate::memory::se_jit_call_eh_direct as *const () as usize as u64;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut b = vec![0u8; 48];
+                // Offset 0:  LDR x1, [pc, #24]   (target_va)
+                // Offset 4:  LDR x2, [pc, #28]   (func)
+                // Offset 8:  LDR x16, [pc, #32]  (se_jit_call_eh_direct)
+                // Offset 12: BR  x16
+                // Offset 16: NOP
+                // Offset 20: NOP
+                // Offset 24: target_va
+                // Offset 32: func
+                // Offset 40: helper
+                b[0..4].copy_from_slice(&0x5800_00C1u32.to_le_bytes());
+                b[4..8].copy_from_slice(&0x5800_00E2u32.to_le_bytes());
+                b[8..12].copy_from_slice(&0x5800_0110u32.to_le_bytes());
+                b[12..16].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+                b[16..20].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                b[20..24].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                b[24..32].copy_from_slice(&target_va.to_le_bytes());
+                b[32..40].copy_from_slice(&func_addr.to_le_bytes());
+                b[40..48].copy_from_slice(&helper.to_le_bytes());
+                return b;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                // x86-64 host test stub: movabs rsi, target_va; movabs rdx, func; movabs rax, helper; jmp rax
+                let mut b = vec![0x90u8; 48];
+                b[0] = 0x48; b[1] = 0xbe;
+                b[2..10].copy_from_slice(&target_va.to_le_bytes());
+                b[10] = 0x48; b[11] = 0xba;
+                b[12..20].copy_from_slice(&func_addr.to_le_bytes());
+                b[20] = 0x48; b[21] = 0xb8;
+                b[22..30].copy_from_slice(&helper.to_le_bytes());
+                b[30] = 0xff; b[31] = 0xe0;
+                return b;
+            }
         }
-        let mut stubs = self.direct_stubs.lock().unwrap();
-        if let Some(&addr) = stubs.get(&target_va) {
-            return Ok((addr, false));
-        }
+        let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
         #[cfg(target_arch = "aarch64")]
-        let stub_bytes: [u8; 32] = {
-            let mut b = [0u8; 32];
-            // Offset 0:  LDR x1, [pc, #16]   (0x58000081)
-            // Offset 4:  LDR x16, [pc, #20]  (0x580000B0)
-            // Offset 8:  BR  x16             (0xD61F0200)
-            // Offset 12: NOP                 (0xD503201F)
+        {
+            let mut b = vec![0u8; 32];
+            // Offset 0:  LDR x1, [pc, #16]   (target_va)
+            // Offset 4:  LDR x16, [pc, #20]  (se_jit_call_nt_direct_pushed)
+            // Offset 8:  BR  x16
+            // Offset 12: NOP
             // Offset 16: target_va
-            // Offset 24: se_jit_call_nt_direct_pushed
+            // Offset 24: helper
             b[0..4].copy_from_slice(&0x5800_0081u32.to_le_bytes());
             b[4..8].copy_from_slice(&0x5800_00B0u32.to_le_bytes());
             b[8..12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
             b[12..16].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
             b[16..24].copy_from_slice(&target_va.to_le_bytes());
-            let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
             b[24..32].copy_from_slice(&helper.to_le_bytes());
             b
-        };
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        let stub_bytes: [u8; 32] = {
-            // x86-64 host test fallback stub:
-            //   48 be <target_va>  (movabs rsi, target_va)
-            //   48 b8 <helper>     (movabs rax, se_jit_call_nt_direct_pushed)
-            //   ff e0              (jmp rax)
-            let mut b = [0x90u8; 32];
+        {
+            // x86-64 host test fallback stub: movabs rsi, target_va; movabs rax, helper; jmp rax
+            let mut b = vec![0x90u8; 32];
             b[0] = 0x48; b[1] = 0xbe;
             b[2..10].copy_from_slice(&target_va.to_le_bytes());
             b[10] = 0x48; b[11] = 0xb8;
-            let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
             b[12..20].copy_from_slice(&helper.to_le_bytes());
             b[20] = 0xff; b[21] = 0xe0;
             b
+        }
+    }
+
+    fn resolve_direct_target(&self, target_va: u64) -> Result<(u64, bool), String> {
+        let eh_func = match self.nt_table.get_tagged(target_va) {
+            Some((func, false)) => return Ok((func as usize as u64, true)),
+            Some((func, true)) => Some(func),
+            None => None,
         };
+        let mut stubs = self.direct_stubs.lock().unwrap();
+        if let Some(&addr) = stubs.get(&target_va) {
+            return Ok((addr, false));
+        }
+        let stub_bytes = Self::build_direct_stub(target_va, eh_func);
         let ptr = self.arena.emit_live(&stub_bytes)?;
         let addr = ptr as usize as u64;
         stubs.insert(target_va, addr);
@@ -131,27 +173,84 @@ impl JitEngine {
         if pending.is_empty() {
             return;
         }
-        let mut patches: Vec<(usize, u64)> = Vec::with_capacity(pending.len());
-        let mut linked = 0usize;
-        let mut stubbed = 0usize;
-        for (slot_addr, rva) in pending {
-            let target_va = 0x14000_0000u64 + rva as u64;
-            match self.resolve_direct_target(target_va) {
-                Ok((dst, is_direct)) => {
-                    patches.push((slot_addr, dst));
-                    if is_direct { linked += 1; } else { stubbed += 1; }
+        // Perf #46: collect all unique fallback targets first and emit them in a single
+        // tightly packed `emit_batch` pass (saving ~220-450 MB RAM and 28k+ iTLB pages
+        // vs calling `emit_live` per stub). Compiled EH targets bypass L1_CACHE via
+        // `se_jit_call_eh_direct`.
+        let mut need_stub_vas: Vec<u64> = Vec::new();
+        let mut need_stub_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut seen_stub: HashMap<u64, ()> = HashMap::new();
+        {
+            let existing = self.direct_stubs.lock().unwrap();
+            for &(_, rva) in &pending {
+                let target_va = 0x14000_0000u64 + rva as u64;
+                if existing.contains_key(&target_va) || seen_stub.contains_key(&target_va) {
+                    continue;
                 }
-                Err(e) => {
-                    self.log_fail("direct_link_err", target_va, &e);
+                match self.nt_table.get_tagged(target_va) {
+                    Some((_, false)) => {}
+                    Some((func, true)) => {
+                        seen_stub.insert(target_va, ());
+                        need_stub_vas.push(target_va);
+                        need_stub_bytes.push(Self::build_direct_stub(target_va, Some(func)));
+                    }
+                    None => {
+                        seen_stub.insert(target_va, ());
+                        need_stub_vas.push(target_va);
+                        need_stub_bytes.push(Self::build_direct_stub(target_va, None));
+                    }
                 }
             }
         }
+        if !need_stub_bytes.is_empty() {
+            let slices: Vec<&[u8]> = need_stub_bytes.iter().map(|b| b.as_slice()).collect();
+            match self.arena.emit_batch(&slices) {
+                Ok(ptrs) => {
+                    let mut stubs = self.direct_stubs.lock().unwrap();
+                    for (tva, ptr) in need_stub_vas.into_iter().zip(ptrs.into_iter()) {
+                        stubs.insert(tva, ptr as usize as u64);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[aot] direct-link stub emit_batch failed: {e}");
+                    return;
+                }
+            }
+        }
+
+        let stubs = self.direct_stubs.lock().unwrap();
+        let mut patches: Vec<(usize, u64)> = Vec::with_capacity(pending.len());
+        let mut linked = 0usize;
+        let mut eh_linked = 0usize;
+        let mut stubbed = 0usize;
+        for (slot_addr, rva) in pending {
+            let target_va = 0x14000_0000u64 + rva as u64;
+            match self.nt_table.get_tagged(target_va) {
+                Some((func, false)) => {
+                    patches.push((slot_addr, func as usize as u64));
+                    linked += 1;
+                }
+                Some((_, true)) => {
+                    if let Some(&dst) = stubs.get(&target_va) {
+                        patches.push((slot_addr, dst));
+                        eh_linked += 1;
+                    }
+                }
+                None => {
+                    if let Some(&dst) = stubs.get(&target_va) {
+                        patches.push((slot_addr, dst));
+                        stubbed += 1;
+                    }
+                }
+            }
+        }
+        let unique_stubs = stubs.len();
+        drop(stubs);
         if let Err(e) = self.arena.patch_u64_batch(&patches) {
             eprintln!("[aot] direct-link patch_u64_batch failed: {e}");
             return;
         }
-        let unique_stubs = self.direct_stubs.lock().unwrap().len();
-        eprintln!("[aot] direct-link linked={linked} stubs={stubbed} unique_stubs={unique_stubs}");
+        eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs}");
     }
 
     #[inline(always)]

@@ -1023,7 +1023,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
                 "dxgi.maxFrameLatency = 2\n"
-                "dxvk.numCompilerThreads = 2\n");
+                "dxvk.numCompilerThreads = 2\n"
+                "dxvk.trackPipelineLifetime = True\n");
             if (opt_gfx) {
                 fprintf(cf,
                     "d3d11.cachedDynamicResources = a\n"

@@ -48,8 +48,14 @@ impl CodeTable {
                 fn_ptr: AtomicPtr::new(ptr::null_mut()),
             });
         }
+        let slots = v.into_boxed_slice();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let bytes = CACHE_SLOTS * core::mem::size_of::<Slot>();
+            let _ = libc::madvise(slots.as_ptr() as *mut libc::c_void, bytes, libc::MADV_HUGEPAGE);
+        }
         Self {
-            slots: v.into_boxed_slice(),
+            slots,
             gen: AtomicU64::new(1),
             fallback: Mutex::new(HashMap::new()),
         }
@@ -223,6 +229,10 @@ impl WxArena {
         };
         if p == libc::MAP_FAILED {
             return Err(format!("mmap W^X slab failed (size={size})"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let _ = libc::madvise(p, size, libc::MADV_HUGEPAGE);
         }
         Ok(Slab {
             base: p as *mut u8,
