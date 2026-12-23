@@ -722,7 +722,18 @@ extern "C" int32_t hp_d3d11_create_device(void* adapter, uint32_t driver, uint32
                                    reinterpret_cast<ID3D11DeviceContext**>(context));
     unsigned fl = 0;
     if (device && *device) fl = static_cast<ID3D11Device*>(*device)->GetFeatureLevel();
-    if (SUCCEEDED(hr) && context && *context) w64_native_set_imm_ctx(*context);
+    if (SUCCEEDED(hr)) {
+        if (context && *context) {
+            w64_native_set_imm_ctx(*context);
+        } else if (device && *device) {
+            ID3D11DeviceContext* imm = nullptr;
+            static_cast<ID3D11Device*>(*device)->GetImmediateContext(&imm);
+            if (imm) {
+                w64_native_set_imm_ctx(imm);
+                imm->Release();
+            }
+        }
+    }
     w64_log("[d3d11] D3D11CreateDevice(adapter %p, driver %u, flags %#x, %u levels) -> %#x, feature level %#x",
             adapter, driver, flags, nlevels, unsigned(hr), fl);
     // FAILED, not hr != 0: a no-output feature-level probe is
