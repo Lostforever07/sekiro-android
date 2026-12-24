@@ -57,7 +57,11 @@ namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
        NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
-       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CLEAR, NK_STATE_EXEC_CL, NK_STATE_VSCB1, NK_STATE_PSCB1 };
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP,
+       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
+       NK_DRAW_IDX, NK_DRAW,
+       NK_STATE_CLEAR, NK_STATE_EXEC_CL,
+       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_OMRT_UAV, NK_DRAW_IDXI, NK_DRAW_INST };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -532,12 +536,12 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)
     static const Slot ctx_fast[] = {
         { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_STATE_VSCB },
-        { vidx(&ID3D11DeviceContext::PSSetShaderResources), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::PSSetShaderResources), NK_STATE_PSSRV },
         { vidx(&ID3D11DeviceContext::PSSetShader), NK_STATE_PS },
         { vidx(&ID3D11DeviceContext::PSSetSamplers), NK_STATE_PSSMP },
         { vidx(&ID3D11DeviceContext::VSSetShader), NK_STATE_VS },
-        { vidx(&ID3D11DeviceContext::DrawIndexed), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::Draw), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::DrawIndexed), NK_DRAW_IDX },
+        { vidx(&ID3D11DeviceContext::Draw), NK_DRAW },
         { vidx(&ID3D11DeviceContext::Unmap), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_STATE_PSCB },
         { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_STATE_IL },
@@ -545,14 +549,14 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetShader), NK_STATE_GS },
         { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_STATE_TOPO },
-        { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_STATE_VSSRV },
         { vidx(&ID3D11DeviceContext::VSSetSamplers), NK_STATE_VSSMP },
-        { vidx(&ID3D11DeviceContext::OMSetRenderTargets), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::OMSetRenderTargets), NK_STATE_OMRT },
         { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_STATE_BS },
         { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_STATE_DS },
         { vidx(&ID3D11DeviceContext::RSSetState), NK_STATE_RS },
-        { vidx(&ID3D11DeviceContext::RSSetViewports), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::RSSetViewports), NK_STATE_VP },
+        { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_STATE_SCISSOR },
         { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyResource), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Dispatch), NK_REG4 },
@@ -589,8 +593,8 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::CopyStructureCount), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Map), NK_REG8 },
         { vidx(&ID3D11DeviceContext::IASetVertexBuffers), NK_REG8 },
-        { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), NK_REG8 },
-        { vidx(&ID3D11DeviceContext::DrawInstanced), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), NK_DRAW_IDXI },
+        { vidx(&ID3D11DeviceContext::DrawInstanced), NK_DRAW_INST },
         { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::VSSetConstantBuffers1), NK_STATE_VSCB1 },
@@ -600,7 +604,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext1::HSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::DSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext::CSSetUnorderedAccessViews), NK_REG8 },
-        { vidx(&ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews), NK_STATE_OMRT_UAV },
         { vidx(&ID3D11DeviceContext::GetData), NK_REG8 },
         { vidx(&ID3D11DeviceContext::ResolveSubresource), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::ClearView), NK_REG8 },
@@ -1028,12 +1032,27 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                         }
                     }
                     if (max_f > min_f && min_f > 0) {
+                        const char* e_pin = getenv("W64_PIN_PRIME");
+                        int pin_prime = (!e_pin || e_pin[0] != '0') ? 1 : 0;
+                        int prime_cnt = 0;
+                        for (long c = 0; c < ncpu; c++) {
+                            if (freqs[c] == max_f) prime_cnt++;
+                        }
                         cpu_set_t set;
                         CPU_ZERO(&set);
-                        for (long c = 0; c < ncpu; c++) {
-                            if (freqs[c] > min_f) {
-                                CPU_SET((int)c, &set);
-                                big_mask |= (1UL << c);
+                        if (pin_prime && prime_cnt >= 1 && prime_cnt <= 2) {
+                            for (long c = 0; c < ncpu; c++) {
+                                if (freqs[c] == max_f) {
+                                    CPU_SET((int)c, &set);
+                                    big_mask |= (1UL << c);
+                                }
+                            }
+                        } else {
+                            for (long c = 0; c < ncpu; c++) {
+                                if (freqs[c] > min_f) {
+                                    CPU_SET((int)c, &set);
+                                    big_mask |= (1UL << c);
+                                }
                             }
                         }
                         if (big_mask) sched_setaffinity(0, sizeof(set), &set);
@@ -1159,6 +1178,20 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               }
                           }
                       }
+                  }
+              }
+              /* Perf #56: 1-time read-only SoloParamRepository probe (0x3d978c0) after gameplay starts. */
+              static int spr_logged = 0;
+              if (!spr_logged && ok >= 600 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+                  uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
+                  uint64_t spr1 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978d0ULL);
+                  if (spr0 >= 0x10000ULL && spr0 < 0x0000800000000000ULL && (spr0 & 7ULL) == 0) {
+                      spr_logged = 1;
+                      const volatile uint64_t* q = reinterpret_cast<const volatile uint64_t*>(spr0);
+                      w64_log_error("[perf56] SoloParamRepo ptr=0x%llx aux=0x%llx hdr=[%llx %llx %llx %llx]",
+                                    (unsigned long long)spr0, (unsigned long long)spr1,
+                                    (unsigned long long)q[0], (unsigned long long)q[1],
+                                    (unsigned long long)q[2], (unsigned long long)q[3]);
                   }
               }
           }

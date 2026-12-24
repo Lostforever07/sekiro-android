@@ -476,12 +476,19 @@ static void sekiro_patch_far_detail(uint64_t base, size_t img_size)
         fprintf(stderr, "[gfx-patch] skip FarDetail rva=0x%x (sig mismatch)\n", rva);
         return;
     }
-    static const uint8_t k_50m[31] = {
+    float far_dist = 50.0f;
+    const char *e_fd = getenv("W64_FAR_DIST");
+    if (e_fd && *e_fd) {
+        float v = (float)atof(e_fd);
+        if (v >= 15.0f && v <= 200.0f) far_dist = v;
+    }
+    uint8_t k_far[31] = {
         0xc7,0x87,0xec,0x03,0x00,0x00,0x00,0x00,0x80,0x3f,  /* [rdi+0x3ec] = 1.0f */
         0xc6,0x87,0xf1,0x03,0x00,0x00,0x01,                 /* [rdi+0x3f1] = 1 (ForceOverrideDrawDist) */
-        0xc7,0x87,0xf4,0x03,0x00,0x00,0x00,0x00,0x48,0x42,  /* [rdi+0x3f4] = 50.0f */
+        0xc7,0x87,0xf4,0x03,0x00,0x00,0x00,0x00,0x48,0x42,  /* [rdi+0x3f4] = far_dist */
         0x90,0x90,0x90,0x90
     };
+    memcpy(k_far + 23, &far_dist, 4);
     long pgsz = sysconf(_SC_PAGESIZE);
     if (pgsz <= 0) pgsz = 4096;
     uintptr_t page = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
@@ -490,9 +497,9 @@ static void sekiro_patch_far_detail(uint64_t base, size_t img_size)
         fprintf(stderr, "[gfx-patch] mprotect rw failed for FarDetail\n");
         return;
     }
-    memcpy(p, k_50m, sizeof(k_50m));
+    memcpy(p, k_far, sizeof(k_far));
     mprotect((void *)page, len, PROT_READ | PROT_EXEC);
-    fprintf(stderr, "[gfx-patch] FAR DETAIL OFF (50m draw-dist override) rva=0x%x\n", rva);
+    fprintf(stderr, "[gfx-patch] FAR DETAIL OFF (%.0fm draw-dist override) rva=0x%x\n", far_dist, rva);
 }
 
 static int g_jit_ready;

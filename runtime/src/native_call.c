@@ -22,7 +22,11 @@
 #include <time.h>
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <ucontext.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
+
+extern uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
 
 int hp_native_classify(void *self, uint64_t fn);                       /* gfx/hp_d3d11.cpp */
 int32_t hp_native_desc_call(int kind, void *self, uint64_t fn, void *out);
@@ -34,7 +38,11 @@ int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 
 enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
        NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
-       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CLEAR, NK_STATE_EXEC_CL, NK_STATE_VSCB1, NK_STATE_PSCB1 };
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP,
+       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
+       NK_DRAW_IDX, NK_DRAW,
+       NK_STATE_CLEAR, NK_STATE_EXEC_CL,
+       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_OMRT_UAV, NK_DRAW_IDXI, NK_DRAW_INST };
 
 /* ---- the native images: code ranges (call targets), whole ranges (vtables) ----
  * dxvk-modern-v2 (adapted from ROTTR; its CI #36 device crash):
@@ -167,6 +175,15 @@ typedef struct {
     uint64_t ps_cb[14];
     uint64_t vs_smp[16];
     uint64_t ps_smp[16];
+    uint64_t ps_srv[32];
+    uint64_t vs_srv[16];
+    uint32_t vp_cnt;
+    uint32_t sc_cnt;
+    uint32_t om_cnt;
+    uint64_t om_dsv;
+    uint64_t om_rtv[8];
+    uint8_t  vp_data[4 * 24];
+    uint8_t  sc_data[4 * 16];
     uint64_t hits, total;
 } d3d_sc_t;
 
@@ -257,6 +274,13 @@ static inline void w64_sc_reset(d3d_sc_t *sc, uint64_t ctx, uint32_t ep)
     memset(sc->ps_cb, 0xff, sizeof(sc->ps_cb));
     memset(sc->vs_smp, 0xff, sizeof(sc->vs_smp));
     memset(sc->ps_smp, 0xff, sizeof(sc->ps_smp));
+    memset(sc->ps_srv, 0xff, sizeof(sc->ps_srv));
+    memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
+    sc->vp_cnt = ~0u;
+    sc->sc_cnt = ~0u;
+    sc->om_cnt = ~0u;
+    sc->om_dsv = ~0ull;
+    memset(sc->om_rtv, 0xff, sizeof(sc->om_rtv));
     sc->valid = 1;
 }
 
@@ -381,6 +405,73 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
                 sc->hits++; *rax_out = 0; return 1;
             }
             break;
+        case NK_STATE_PSSRV:
+            if (w64_sc_check_slots(sc->ps_srv, 32, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_VSSRV:
+            if (w64_sc_check_slots(sc->vs_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_VP: {
+            uint32_t n = (uint32_t)a1;
+            if (n <= 4 && (n == 0 || a2 != 0)) {
+                size_t bytes = (size_t)n * 24u;
+                if (sc->vp_cnt == n && (bytes == 0 || memcmp(sc->vp_data, (const void *)(uintptr_t)a2, bytes) == 0)) {
+                    sc->hits++; *rax_out = 0; return 1;
+                }
+                sc->vp_cnt = n;
+                if (bytes) memcpy(sc->vp_data, (const void *)(uintptr_t)a2, bytes);
+            } else {
+                sc->vp_cnt = ~0u;
+            }
+            break;
+        }
+        case NK_STATE_SCISSOR: {
+            uint32_t n = (uint32_t)a1;
+            if (n <= 4 && (n == 0 || a2 != 0)) {
+                size_t bytes = (size_t)n * 16u;
+                if (sc->sc_cnt == n && (bytes == 0 || memcmp(sc->sc_data, (const void *)(uintptr_t)a2, bytes) == 0)) {
+                    sc->hits++; *rax_out = 0; return 1;
+                }
+                sc->sc_cnt = n;
+                if (bytes) memcpy(sc->sc_data, (const void *)(uintptr_t)a2, bytes);
+            } else {
+                sc->sc_cnt = ~0u;
+            }
+            break;
+        }
+        case NK_STATE_OMRT: {
+            uint32_t n = (uint32_t)a1;
+            const uint64_t *rtvs = (const uint64_t *)(uintptr_t)a2;
+            uint64_t dsv = a3;
+            if (n <= 8) {
+                int same = (sc->om_cnt == n && sc->om_dsv == dsv);
+                if (same && n > 0) {
+                    if (!rtvs) {
+                        for (uint32_t i = 0; i < n; i++) if (sc->om_rtv[i] != 0) { same = 0; break; }
+                    } else {
+                        for (uint32_t i = 0; i < n; i++) if (sc->om_rtv[i] != rtvs[i]) { same = 0; break; }
+                    }
+                }
+                if (same) { sc->hits++; *rax_out = 0; return 1; }
+                sc->om_cnt = n;
+                sc->om_dsv = dsv;
+                for (uint32_t i = 0; i < n; i++) sc->om_rtv[i] = rtvs ? rtvs[i] : 0;
+            } else {
+                sc->om_cnt = ~0u;
+            }
+            /* D3D11 hazard rule: binding RTV/DSV auto-unbinds aliasing SRVs. */
+            memset(sc->ps_srv, 0xff, sizeof(sc->ps_srv));
+            memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
+            break;
+        }
+        case NK_DRAW_IDX:
+        case NK_DRAW:
+            if ((uint32_t)a1 == 0) { sc->hits++; *rax_out = 0; return 1; }
+            break;
         default:
             break;
         }
@@ -389,7 +480,67 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
     return 1;
 }
 
-void w64_prof_start_render_tid(int tid) { (void)tid; }
+/* Perf #56: Lightweight 250 Hz SIGPROF PC-sampling profiler on render-tid.
+ * Signal handler is 100% async-signal-safe (1 atomic add + 1 store into ring).
+ * Killswitch: W64_PROF=0 disables sampling completely. */
+#define PROF_RING_SZ 4096u
+static uint64_t g_prof_ring[PROF_RING_SZ];
+static _Atomic uint32_t g_prof_wr __attribute__((aligned(64))) = 0;
+static _Atomic int g_prof_tid = 0;
+static _Atomic int g_prof_started = 0;
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+static void prof_sig_handler(int sig, siginfo_t *si, void *uctx)
+{
+    (void)sig; (void)si;
+    if (!uctx) return;
+    uint64_t pc = (uint64_t)((const ucontext_t *)uctx)->uc_mcontext.pc;
+    uint32_t idx = atomic_fetch_add_explicit(&g_prof_wr, 1u, memory_order_relaxed);
+    g_prof_ring[idx & (PROF_RING_SZ - 1u)] = pc;
+}
+
+static void *prof_sampler_thread(void *arg)
+{
+    (void)arg;
+    pid_t pid = getpid();
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 4000000L; /* 4 ms = 250 Hz */
+    for (;;) {
+        nanosleep(&ts, NULL);
+        int tid = atomic_load_explicit(&g_prof_tid, memory_order_relaxed);
+        if (tid > 0) {
+            syscall(SYS_tgkill, pid, tid, SIGPROF);
+        }
+    }
+    return NULL;
+}
+#endif
+
+void w64_prof_start_render_tid(int tid)
+{
+    if (tid <= 0) return;
+    const char *e_prof = getenv("W64_PROF");
+    if (e_prof && e_prof[0] == '0') return;
+    atomic_store_explicit(&g_prof_tid, tid, memory_order_release);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (atomic_exchange_explicit(&g_prof_started, 1, memory_order_acq_rel) == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = prof_sig_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGPROF, &sa, NULL) == 0) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, prof_sampler_thread, NULL) == 0) {
+                pthread_detach(th);
+            }
+        }
+    }
+#endif
+}
+
+typedef struct { uint64_t key; uint32_t cnt; } prof_bin_t;
 
 void w64_prof_dump_and_reset(void)
 {
@@ -399,6 +550,97 @@ void w64_prof_dump_and_reset(void)
         w64_log_error("[perf53] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
                       (unsigned long long)sh, (unsigned long long)st, 100.0 * (double)sh / (double)st);
     }
+#if defined(__ANDROID__) && defined(__aarch64__)
+    uint32_t n = atomic_exchange_explicit(&g_prof_wr, 0u, memory_order_relaxed);
+    if (n == 0) return;
+    uint32_t cnt = n > PROF_RING_SZ ? PROF_RING_SZ : n;
+    prof_bin_t jit_bins[256];
+    uint32_t jit_n = 0;
+    prof_bin_t nat_bins[64];
+    uint32_t nat_n = 0;
+    uint32_t jit_total = 0, nat_total = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t pc = g_prof_ring[i];
+        if (!pc) continue;
+        size_t off = 0;
+        uint64_t gva = w64_jit_lookup_host_pc((size_t)pc, &off);
+        if (gva) {
+            jit_total++;
+            uint64_t rva = (w64_image_base && gva >= w64_image_base && gva < w64_image_base + w64_image_size)
+                           ? (gva - w64_image_base) : gva;
+            uint32_t j;
+            for (j = 0; j < jit_n; j++) {
+                if (jit_bins[j].key == rva) { jit_bins[j].cnt++; break; }
+            }
+            if (j == jit_n && jit_n < 256) {
+                jit_bins[jit_n].key = rva;
+                jit_bins[jit_n].cnt = 1;
+                jit_n++;
+            }
+        } else {
+            nat_total++;
+            Dl_info dli;
+            uint64_t nkey = pc & ~0xfffULL;
+            if (dladdr((const void *)(uintptr_t)pc, &dli)) {
+                if (dli.dli_saddr) nkey = (uint64_t)(uintptr_t)dli.dli_saddr;
+                else if (dli.dli_fbase) nkey = (uint64_t)(uintptr_t)dli.dli_fbase;
+            }
+            uint32_t j;
+            for (j = 0; j < nat_n; j++) {
+                if (nat_bins[j].key == nkey) { nat_bins[j].cnt++; break; }
+            }
+            if (j == nat_n && nat_n < 64) {
+                nat_bins[nat_n].key = nkey;
+                nat_bins[nat_n].cnt = 1;
+                nat_n++;
+            }
+        }
+    }
+    uint32_t tot = jit_total + nat_total;
+    if (tot == 0) return;
+    w64_log_error("[perf56] prof samples=%u jit=%.1f%% native=%.1f%%",
+                  tot, 100.0 * (double)jit_total / (double)tot, 100.0 * (double)nat_total / (double)tot);
+    /* Top 10 guest sekiro.exe RVAs */
+    char jbuf[512];
+    int jpos = snprintf(jbuf, sizeof(jbuf), "[perf56] top-jit:");
+    for (int k = 0; k < 10 && k < (int)jit_n; k++) {
+        uint32_t best = (uint32_t)k;
+        for (uint32_t j = (uint32_t)k + 1; j < jit_n; j++) {
+            if (jit_bins[j].cnt > jit_bins[best].cnt) best = j;
+        }
+        prof_bin_t tmp = jit_bins[k]; jit_bins[k] = jit_bins[best]; jit_bins[best] = tmp;
+        if (jpos < (int)sizeof(jbuf) - 32) {
+            jpos += snprintf(jbuf + jpos, sizeof(jbuf) - (size_t)jpos, " 0x%llx(%.1f%%)",
+                             (unsigned long long)jit_bins[k].key, 100.0 * (double)jit_bins[k].cnt / (double)tot);
+        }
+    }
+    w64_log_error("%s", jbuf);
+    /* Top 5 native host symbols/libs */
+    char nbuf[512];
+    int npos = snprintf(nbuf, sizeof(nbuf), "[perf56] top-nat:");
+    for (int k = 0; k < 5 && k < (int)nat_n; k++) {
+        uint32_t best = (uint32_t)k;
+        for (uint32_t j = (uint32_t)k + 1; j < nat_n; j++) {
+            if (nat_bins[j].cnt > nat_bins[best].cnt) best = j;
+        }
+        prof_bin_t tmp = nat_bins[k]; nat_bins[k] = nat_bins[best]; nat_bins[best] = tmp;
+        Dl_info dli;
+        const char *name = "?";
+        if (dladdr((const void *)(uintptr_t)nat_bins[k].key, &dli)) {
+            if (dli.dli_sname && dli.dli_sname[0]) {
+                name = dli.dli_sname;
+            } else if (dli.dli_fname && dli.dli_fname[0]) {
+                const char *sl = strrchr(dli.dli_fname, '/');
+                name = sl ? sl + 1 : dli.dli_fname;
+            }
+        }
+        if (npos < (int)sizeof(nbuf) - 48) {
+            npos += snprintf(nbuf + npos, sizeof(nbuf) - (size_t)npos, " %.28s(%.1f%%)",
+                             name, 100.0 * (double)nat_bins[k].cnt / (double)tot);
+        }
+    }
+    w64_log_error("%s", nbuf);
+#endif
 }
 
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8 / NK_CLEAR_DSV),
@@ -433,11 +675,23 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_REG8 || kind == NK_STATE_VSCB1 || kind == NK_STATE_PSCB1, 0)) {
-        if (kind == NK_STATE_VSCB1 && t_nc.sc.valid && t_nc.sc.ctx == r[1])
-            memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
-        else if (kind == NK_STATE_PSCB1 && t_nc.sc.valid && t_nc.sc.ctx == r[1])
-            memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
+    if (__builtin_expect(kind == NK_REG8 || (kind >= NK_STATE_VSCB1 && kind <= NK_DRAW_INST), 0)) {
+        if ((kind == NK_DRAW_IDXI || kind == NK_DRAW_INST) && ((uint32_t)r[2] == 0 || (uint32_t)r[8] == 0)) {
+            t_nc.sc.hits++;
+            t_nc.sc.total++;
+            r[0] = 0;
+            r[4] += 8;
+            return 1;
+        }
+        if (t_nc.sc.valid && t_nc.sc.ctx == r[1]) {
+            if (kind == NK_STATE_VSCB1) memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
+            else if (kind == NK_STATE_PSCB1) memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
+            else if (kind == NK_STATE_OMRT_UAV) {
+                t_nc.sc.om_cnt = ~0u;
+                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
+                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
+            }
+        }
         uint64_t sp = r[4];
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
@@ -469,11 +723,23 @@ void w64_native_call(CPU *c, uint64_t fn)
         c->rsp += 8;
         return;
     }
-    if (__builtin_expect(kind == NK_REG8 || kind == NK_STATE_VSCB1 || kind == NK_STATE_PSCB1, 0)) {
-        if (kind == NK_STATE_VSCB1 && t_nc.sc.valid && t_nc.sc.ctx == c->rcx)
-            memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
-        else if (kind == NK_STATE_PSCB1 && t_nc.sc.valid && t_nc.sc.ctx == c->rcx)
-            memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
+    if (__builtin_expect(kind == NK_REG8 || (kind >= NK_STATE_VSCB1 && kind <= NK_DRAW_INST), 0)) {
+        if ((kind == NK_DRAW_IDXI || kind == NK_DRAW_INST) && ((uint32_t)c->rdx == 0 || (uint32_t)c->r8 == 0)) {
+            t_nc.sc.hits++;
+            t_nc.sc.total++;
+            c->rax = 0;
+            c->rsp += 8;
+            return;
+        }
+        if (t_nc.sc.valid && t_nc.sc.ctx == c->rcx) {
+            if (kind == NK_STATE_VSCB1) memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
+            else if (kind == NK_STATE_PSCB1) memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
+            else if (kind == NK_STATE_OMRT_UAV) {
+                t_nc.sc.om_cnt = ~0u;
+                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
+                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
+            }
+        }
         uint64_t sp = c->rsp;
         c->rax = ((ncall8_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9,
                                            rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
