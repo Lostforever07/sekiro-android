@@ -747,27 +747,26 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_SAVEDIR", saveDir);
 
         /* Graphics preset & FPS cap */
-        String preset = (in != null && in.hasExtra("gfx_preset")) ? in.getStringExtra("gfx_preset") : prefs.getString(Launcher.PREF_PRESET, "balanced");
-        if (!"low".equals(preset) && !"high".equals(preset) && !"custom".equals(preset) && !"max".equals(preset)) preset = "balanced";
-        int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : Launcher.fpsCap(prefs);
-        if (fpsCap != 30 && fpsCap != 60 && fpsCap != 90 && fpsCap != 120) fpsCap = 60;
+        String preset = (in != null && in.hasExtra("gfx_preset")) ? in.getStringExtra("gfx_preset") : prefs.getString(Launcher.PREF_PRESET, "low");
+        if (!"balanced".equals(preset) && !"high".equals(preset) && !"custom".equals(preset) && !"max".equals(preset)) preset = "low";
+        int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 30) : Launcher.fpsCap(prefs);
+        if (fpsCap != 30 && fpsCap != 60 && fpsCap != 90 && fpsCap != 120) fpsCap = 30;
         nativeSetenv("W64_GFX_PRESET", preset);
         String customGfx = prefs.getString(Launcher.PREF_CUSTOM_GFX, "");
         nativeSetenv("W64_CUSTOM_GFX", customGfx != null ? customGfx : "");
-        String cpuTso = prefs.getString(Launcher.PREF_CPU_TSO, "2");
-        if (!"1".equals(cpuTso) && !"2".equals(cpuTso) && !"3".equals(cpuTso)) cpuTso = "2";
-        nativeSetenv("SE64_JIT_TSO", cpuTso);
-        String grassMode = prefs.getString(Launcher.PREF_GRASS_MODE, "100");
-        if (!"off".equals(grassMode) && !"50".equals(grassMode) && !"100".equals(grassMode)) grassMode = "100";
+        /* Hard-locked to Balanced TSO (t2/t2+) for everyone. */
+        nativeSetenv("SE64_JIT_TSO", "2");
+        String grassMode = prefs.getString(Launcher.PREF_GRASS_MODE, "off");
+        if (!"off".equals(grassMode) && !"50".equals(grassMode) && !"100".equals(grassMode)) grassMode = "off";
         nativeSetenv("W64_GRASS_MODE", grassMode);
-        String clothOff = prefs.getString(Launcher.PREF_CLOTH_OFF, "0");
+        String clothOff = prefs.getString(Launcher.PREF_CLOTH_OFF, "1");
         nativeSetenv("W64_CLOTH_OFF", "1".equals(clothOff) ? "1" : "0");
-        String lowTex = prefs.getString(Launcher.PREF_LOW_TEX, "0");
-        nativeSetenv("W64_LOW_TEX", lowTex != null ? lowTex : "0");
+        String lowTex = prefs.getString(Launcher.PREF_LOW_TEX, "128");
+        nativeSetenv("W64_LOW_TEX", lowTex != null ? lowTex : "128");
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
-        String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "");
-        nativeSetenv("W64_GFX_TEX_QUAL", texQual != null ? texQual : "");
+        String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "ultralow");
+        nativeSetenv("W64_GFX_TEX_QUAL", texQual != null && !texQual.isEmpty() ? texQual : "ultralow");
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         /* gfx-real-v1/winfg-v1/upscale-v1: always explicit on or off, so
          * a stale env can never enable a path. Language is the one
@@ -895,7 +894,7 @@ public class SottrActivity extends SDLActivity {
          * size keeps the old native path (no fixed surface/render env).
          * Upscaling: only the surface is panel-sized, and only when the
          * render is smaller; game/DXGI/registry stay internal. */
-        String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "720");
+        String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "540");
         int[] panel = Launcher.panelSize(this);
         int[] rs = RenderRes.renderSize(resMode, panel[0], panel[1]);
         boolean smaller = rs[0] < panel[0] || rs[1] < panel[1];

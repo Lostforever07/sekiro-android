@@ -339,11 +339,16 @@ static void sekiro_patch_gfx_callbacks(uint64_t base, size_t img_size)
 {
     const char *preset = getenv("W64_GFX_PRESET");
     const char *e_cgfx = getenv("W64_CUSTOM_GFX");
-    if (!preset || strcmp(preset, "custom") != 0 || !e_cgfx || !*e_cgfx) return;
-    int cv[13] = {1,1,0,0,0,1,1,1,1,1,1,1,0};
-    if (sscanf(e_cgfx, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-               &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
-               &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) != 13) return;
+    int cv[13] = {0,0,0,0,0,0,0,0,0,0,0,0,0};
+    if (preset && strcmp(preset, "low") == 0) {
+        /* Performance (Low): TRUE OFF all optional engine effects (Water stays playable). */
+    } else if (preset && strcmp(preset, "custom") == 0 && e_cgfx && *e_cgfx) {
+        if (sscanf(e_cgfx, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                   &cv[0],&cv[1],&cv[2],&cv[3],&cv[4],&cv[5],&cv[6],
+                   &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) != 13) return;
+    } else {
+        return;
+    }
     if (cv[1]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da50, "AA");
     if (cv[3]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7dae0, "DOF");
     if (cv[4]  == 0) sekiro_patch_cb_off(base, img_size, 0xf7da00, "MotionBlur");
@@ -456,6 +461,8 @@ static void sekiro_patch_far_detail(uint64_t base, size_t img_size)
                    &cv[7],&cv[8],&cv[9],&cv[10],&cv[11],&cv[12]) == 13) {
             want_off = (cv[8] == 0) ? 1 : 0;
         }
+    } else if (preset && strcmp(preset, "low") == 0) {
+        want_off = 1;
     } else {
         const char *e_lod = getenv("W64_GFX_LOD_LOW");
         if (e_lod && e_lod[0] == '1') want_off = 1;

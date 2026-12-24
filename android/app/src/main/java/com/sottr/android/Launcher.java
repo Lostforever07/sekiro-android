@@ -134,8 +134,8 @@ public class Launcher extends Activity {
         return "game";
     }
     static int fpsCap(SharedPreferences p) {
-        int f = p.getInt(PREF_FPS, 60);
-        return f == 30 || f == 90 || f == 120 ? f : 60;
+        int f = p.getInt(PREF_FPS, 30);
+        return f == 30 || f == 60 || f == 90 || f == 120 ? f : 30;
     }
     /** Real landscape panel pixels {w, h}, shared by label and game. */
     static int[] panelSize(Activity a) {
@@ -455,14 +455,14 @@ public class Launcher extends Activity {
         return mi.totalMem > 0L && mi.totalMem <= (9L << 30);
     }
 
-    private String defaultPreset() { return "balanced"; }
+    private String defaultPreset() { return "low"; }
     private int defaultFps() { return 60; }
     /* Public first-launch defaults: real Balanced, 720 mode (1280 wide,
      * never native; 960 wide on low-RAM), TAA, 60 cap, Win-FG/upscale
      * OFF (untested presenter paths must not break a first launch),
      * HUD on, driver Auto. Fixes the inverted old default (low-RAM big
      * panels got 1920 wide). Saved prefs are unaffected. */
-    private String defaultRes() { return isLowRamDevice() ? "540" : "720"; }
+    private String defaultRes() { return "540"; }
     private String currentResMode(SharedPreferences p) {
         int[] panel = panelSize(this);
         return RenderRes.effectiveMode(p.getString(PREF_RES, defaultRes()), panel[0], panel[1]);
@@ -1788,7 +1788,7 @@ public class Launcher extends Activity {
         addSettingRow(picCard, "Texture quality",
             () -> {
                 SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-                String q = sp.getString(PREF_TEX_QUAL, "low");
+                String q = sp.getString(PREF_TEX_QUAL, "ultralow");
                 if ("ultralow".equals(q)) return "Ultra Low (saves RAM)";
                 if ("medium".equals(q)) return "Medium";
                 if ("high".equals(q)) return "High";
@@ -1798,7 +1798,7 @@ public class Launcher extends Activity {
             () -> showRadioDialog("Texture quality",
                 new String[]{"Ultra Low (best for 8 GB RAM)", "Low", "Medium", "High"},
                 new String[]{"ultralow", "low", "medium", "high"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_TEX_QUAL, "low"),
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_TEX_QUAL, "ultralow"),
                 val -> {
                     String bias = "ultralow".equals(val) ? "2.0" : ("low".equals(val) ? "1.0" : "0.0");
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -1931,26 +1931,11 @@ public class Launcher extends Activity {
                     refreshUiRows();
                 }));
 
-        addSettingRow(spdCard, "CPU speed (TSO)",
-            () -> {
-                String t = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "2");
-                if ("3".equals(t)) return "Strict (Safest, slowest)";
-                if ("1".equals(t)) return "Smart (Experimental)";
-                return "Balanced (Recommended)";
-            },
-            "Lower TSO removes ARM64 memory barriers for higher base FPS. Balanced is fast and stable.",
-            () -> showRadioDialog("CPU speed (TSO)",
-                new String[]{"Smart (Experimental)", "Balanced (Recommended)", "Strict (Safest)"},
-                new String[]{"1", "2", "3"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CPU_TSO, "2"),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CPU_TSO, val).apply();
-                    refreshUiRows();
-                }));
+        /* CPU speed (TSO) UI removed: hard-locked to Balanced (t2/t2+) in SottrActivity. */
 
         addSettingRow(spdCard, "Grass density",
             () -> {
-                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "100");
+                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "off");
                 if ("off".equals(g)) return "Off (Fastest)";
                 if ("50".equals(g)) return "50% (Balanced)";
                 return "100% (Default)";
@@ -1959,20 +1944,20 @@ public class Launcher extends Activity {
             () -> showRadioDialog("Grass density",
                 new String[]{"Off (Fastest - no grass)", "50% (Balanced - half grass)", "100% (Default - full grass)"},
                 new String[]{"off", "50", "100"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "100"),
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GRASS_MODE, "off"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GRASS_MODE, val).apply();
                     refreshUiRows();
                 }));
 
         addSettingRow(spdCard, "Cloth physics",
-            () -> "1".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "0"))
+            () -> "1".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "1"))
                 ? "Off (Fastest)" : "On (Default)",
             "Disables Havok cloth simulation (cloak, robes, banners) for higher CPU FPS without recompiling cache.",
             () -> showRadioDialog("Cloth physics",
                 new String[]{"Off (Fastest - no cloth sim)", "On (Default)"},
                 new String[]{"1", "0"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "0"),
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "1"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CLOTH_OFF, val).apply();
                     refreshUiRows();
@@ -1980,7 +1965,7 @@ public class Launcher extends Activity {
 
         addSettingRow(spdCard, "Texture cap",
             () -> {
-                String v = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "0");
+                String v = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "128");
                 if ("64".equals(v)) return "64px (Ultra-Low)";
                 if ("128".equals(v)) return "128px (Low-Spec)";
                 if ("256".equals(v)) return "256px (Performance)";
@@ -1990,7 +1975,7 @@ public class Launcher extends Activity {
             () -> showRadioDialog("Texture cap",
                 new String[]{"Native (Default)", "256px (Performance)", "128px (Low-Spec)", "64px (Ultra-Low)"},
                 new String[]{"0", "256", "128", "64"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "0"),
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "128"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_LOW_TEX, val).apply();
                     refreshUiRows();

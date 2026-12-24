@@ -3268,7 +3268,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let rhs = self.read_op(ins, 0, w);
                     if w == 4 {
                         /* Perf #57: inline 32-bit 1-op IMUL (no register-file flush/helper call). */
-                        let sa = self.sign_extend_from(self.b.use_var(self.regs[0]), 4);
+                        let r0 = self.b.use_var(self.regs[0]);
+                        let sa = self.sign_extend_from(r0, 4);
                         let sb = self.sign_extend_from(rhs, 4);
                         let p = self.b.ins().imul(sa, sb);
                         let lo = self.and_imm(p, 0xffff_ffff);
@@ -3325,7 +3326,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rhs = self.read_op(ins, 0, w);
                 if w == 4 {
                     /* Perf #57: inline 32-bit MUL (no register-file flush/helper call). */
-                    let a32 = self.and_imm(self.b.use_var(self.regs[0]), 0xffff_ffff);
+                    let r0 = self.b.use_var(self.regs[0]);
+                    let a32 = self.and_imm(r0, 0xffff_ffff);
                     let b32 = self.and_imm(rhs, 0xffff_ffff);
                     let p = self.b.ins().imul(a32, b32);
                     let lo = self.and_imm(p, 0xffff_ffff);
@@ -3372,15 +3374,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                      * is 0 (unsigned) or sign-ext(RAX) (signed) and divisor is safe; cold fallback
                      * to HelperId::Idiv handles 128/64 wide dividends, div-by-zero, and INT_MIN/-1. */
                     let (fast_ok, num_v, den_v) = if w == 4 && !is_signed {
-                        let eax = self.and_imm(self.b.use_var(self.regs[0]), 0xffff_ffff);
-                        let edx = self.and_imm(self.b.use_var(self.regs[2]), 0xffff_ffff);
+                        let r0 = self.b.use_var(self.regs[0]);
+                        let r2 = self.b.use_var(self.regs[2]);
+                        let eax = self.and_imm(r0, 0xffff_ffff);
+                        let edx = self.and_imm(r2, 0xffff_ffff);
                         let d32 = self.and_imm(den, 0xffff_ffff);
                         let hi0 = self.b.ins().icmp_imm(IntCC::Equal, edx, 0);
                         let dnz = self.b.ins().icmp_imm(IntCC::NotEqual, d32, 0);
                         (self.b.ins().band(hi0, dnz), eax, d32)
                     } else if w == 4 {
-                        let eax = self.sign_extend_from(self.b.use_var(self.regs[0]), 4);
-                        let edx = self.sign_extend_from(self.b.use_var(self.regs[2]), 4);
+                        let r0 = self.b.use_var(self.regs[0]);
+                        let r2 = self.b.use_var(self.regs[2]);
+                        let eax = self.sign_extend_from(r0, 4);
+                        let edx = self.sign_extend_from(r2, 4);
                         let d32 = self.sign_extend_from(den, 4);
                         let exp = self.b.ins().sshr_imm(eax, 63);
                         let hi_ok = self.b.ins().icmp(IntCC::Equal, edx, exp);
@@ -3452,9 +3458,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
                     self.b.switch_to_block(merge_blk);
                     self.b.seal_block(merge_blk);
-                    let params = self.b.block_params(merge_blk);
-                    self.b.def_var(self.regs[0], params[0]);
-                    self.b.def_var(self.regs[2], params[1]);
+                    let m_rax = self.b.block_params(merge_blk)[0];
+                    let m_rdx = self.b.block_params(merge_blk)[1];
+                    self.b.def_var(self.regs[0], m_rax);
+                    self.b.def_var(self.regs[2], m_rdx);
                     return Ok(false);
                 }
                 self.flush_state_to_cpu();
