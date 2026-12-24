@@ -27,6 +27,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern "C" {
@@ -57,12 +58,12 @@ void w64_prof_dump_and_reset(void);
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
-       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
-       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP,
-       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_CS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_GSCB, NK_STATE_CSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CSSMP,
+       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_CSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
        NK_DRAW_IDX, NK_DRAW,
        NK_STATE_CLEAR, NK_STATE_EXEC_CL,
-       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_OMRT_UAV, NK_DRAW_IDXI, NK_DRAW_INST };
+       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_GSCB1, NK_STATE_CSCB1, NK_STATE_OMRT_UAV, NK_STATE_CSUAV, NK_DRAW_IDXI, NK_DRAW_INST, NK_STATE_VB };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -547,7 +548,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_STATE_PSCB },
         { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_STATE_IL },
         { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_STATE_IB },
-        { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_STATE_GSCB },
         { vidx(&ID3D11DeviceContext::GSSetShader), NK_STATE_GS },
         { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_STATE_TOPO },
         { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_STATE_VSSRV },
@@ -562,10 +563,10 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::CopyResource), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Dispatch), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Flush), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CSSetShader), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CSSetShaderResources), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CSSetSamplers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::CSSetShader), NK_STATE_CS },
+        { vidx(&ID3D11DeviceContext::CSSetShaderResources), NK_STATE_CSSRV },
+        { vidx(&ID3D11DeviceContext::CSSetConstantBuffers), NK_STATE_CSCB },
+        { vidx(&ID3D11DeviceContext::CSSetSamplers), NK_STATE_CSSMP },
         { vidx(&ID3D11DeviceContext::GSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetShader), NK_REG4 },
@@ -593,18 +594,18 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::SOSetTargets), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyStructureCount), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Map), NK_REG8 },
-        { vidx(&ID3D11DeviceContext::IASetVertexBuffers), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::IASetVertexBuffers), NK_STATE_VB },
         { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), NK_DRAW_IDXI },
         { vidx(&ID3D11DeviceContext::DrawInstanced), NK_DRAW_INST },
         { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::VSSetConstantBuffers1), NK_STATE_VSCB1 },
         { vidx(&ID3D11DeviceContext1::PSSetConstantBuffers1), NK_STATE_PSCB1 },
-        { vidx(&ID3D11DeviceContext1::CSSetConstantBuffers1), NK_REG8 },
-        { vidx(&ID3D11DeviceContext1::GSSetConstantBuffers1), NK_REG8 },
+        { vidx(&ID3D11DeviceContext1::CSSetConstantBuffers1), NK_STATE_CSCB1 },
+        { vidx(&ID3D11DeviceContext1::GSSetConstantBuffers1), NK_STATE_GSCB1 },
         { vidx(&ID3D11DeviceContext1::HSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::DSSetConstantBuffers1), NK_REG8 },
-        { vidx(&ID3D11DeviceContext::CSSetUnorderedAccessViews), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::CSSetUnorderedAccessViews), NK_STATE_CSUAV },
         { vidx(&ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews), NK_STATE_OMRT_UAV },
         { vidx(&ID3D11DeviceContext::GetData), NK_REG8 },
         { vidx(&ID3D11DeviceContext::ResolveSubresource), NK_REG8 },
@@ -1280,65 +1281,30 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                           }
                           return false;
                       };
-                      auto match_u16 = [&](uint64_t ptr, const char* ascii) -> bool {
-                          if ((ptr & 1ULL) != 0 || !page_ok(ptr)) return false;
-                          size_t n = std::strlen(ascii);
-                          if (!page_ok(ptr + n * 2)) return false;
-                          const volatile uint16_t* ws = reinterpret_cast<const volatile uint16_t*>(ptr);
-                          for (size_t k = 0; k < n; k++) {
-                              if (ws[k] != (uint16_t)(uint8_t)ascii[k]) return false;
-                          }
-                          return ws[n] == 0;
-                      };
-                      auto cap_matches_name = [&](uint64_t cap, const char* name) -> bool {
-                          if ((cap & 7ULL) != 0 || !page_ok(cap) || !page_ok(cap + 0xa0)) return false;
-                          /* Check inline UTF-16 or heap UTF-16 pointer anywhere in cap+0x08..0x60. */
-                          for (uint32_t so = 0x08; so <= 0x58; so += 8) {
-                              if (match_u16(cap + so, name)) return true;
-                              uint64_t p = *reinterpret_cast<const volatile uint64_t*>(cap + so);
-                              if (p && match_u16(p, name)) return true;
-                          }
-                          return false;
-                      };
-                      auto find_param_data = [&](uint64_t cap, uint32_t want_stride, const char* want_type,
-                                                 uint64_t* out_dat, uint32_t* out_rows, uint32_t* out_stride) -> bool {
-                          auto check_dat = [&](uint64_t dat) -> bool {
-                              if ((dat & 7ULL) != 0 || !page_ok(dat) || !page_ok(dat + 0x70)) return false;
-                              uint16_t rc = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
-                              if (rc == 0 || rc > 50000) return false;
-                              uint64_t r0 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x48);
-                              if (r0 < 0x40 || r0 > 0x04000000ULL || !page_ok(dat + r0)) return false;
-                              uint32_t st = want_stride;
-                              if (rc >= 2) {
-                                  uint64_t r1 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x60);
-                                  if (r1 <= r0 || (r1 - r0) != want_stride) return false;
-                                  st = (uint32_t)(r1 - r0);
-                              } else {
-                                  /* Single-row param: verify FormatVersion 202 paramType ASCII string. */
-                                  uint64_t pt_off = *reinterpret_cast<const volatile uint64_t*>(dat + 0x0c);
-                                  if (pt_off < 0x40 || pt_off > 0x04000000ULL || !page_ok(dat + pt_off)) return false;
-                                  size_t tn = std::strlen(want_type);
-                                  if (!page_ok(dat + pt_off + tn)) return false;
-                                  const volatile char* ts = reinterpret_cast<const volatile char*>(dat + pt_off);
-                                  for (size_t k = 0; k < tn; k++) {
-                                      if (ts[k] != want_type[k]) return false;
-                                  }
+                      auto read_param_type = [&](uint64_t dat, char out[48]) -> bool {
+                          if ((dat & 7ULL) != 0 || !page_ok(dat) || !page_ok(dat + 0x68)) return false;
+                          uint16_t rc = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
+                          if (rc == 0 || rc > 50000) return false;
+                          auto try_str = [&](uint64_t saddr) -> bool {
+                              if (!page_ok(saddr) || !page_ok(saddr + 31)) return false;
+                              const volatile char* s = reinterpret_cast<const volatile char*>(saddr);
+                              char c0 = s[0];
+                              if (c0 < 'A' || c0 > 'Z') return false;
+                              int n = 0;
+                              while (n < 46) {
+                                  char c = s[n];
+                                  if (c == 0) break;
+                                  if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+                                  out[n++] = c;
                               }
-                              if (!page_ok(dat + r0 + (uint64_t)want_stride - 1)) return false;
-                              *out_dat = dat; *out_rows = rc; *out_stride = st;
-                              return true;
+                              out[n] = 0;
+                              return n >= 6 && n < 46 && out[n - 3] == '_' && out[n - 2] == 'S' && out[n - 1] == 'T';
                           };
-                          for (uint32_t ho = 0x40; ho <= 0x98; ho += 8) {
-                              uint64_t p1 = *reinterpret_cast<const volatile uint64_t*>(cap + ho);
-                              if (!p1 || (p1 & 7ULL) != 0 || !page_ok(p1)) continue;
-                              if (check_dat(p1)) return true;
-                              if (page_ok(p1 + 0x88)) {
-                                  for (uint32_t d2 = 0x40; d2 <= 0x80; d2 += 8) {
-                                      uint64_t p2 = *reinterpret_cast<const volatile uint64_t*>(p1 + d2);
-                                      if (p2 && check_dat(p2)) return true;
-                                  }
-                              }
-                          }
+                          /* Check inline ASCII at dat+0x0c (FormatVersion < 202 / short name) */
+                          if (try_str(dat + 0x0c)) return true;
+                          /* Check 64-bit paramTypeOffset at dat+0x10 (FormatVersion 202 long name) */
+                          uint64_t pt_off = *reinterpret_cast<const volatile uint64_t*>(dat + 0x10);
+                          if (pt_off >= 0x40 && pt_off < 0x04000000ULL && try_str(dat + pt_off)) return true;
                           return false;
                       };
 
@@ -1347,11 +1313,26 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
                       if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
                           int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0;
-                          int valid_ptrs = 0;
-                          auto try_cap = [&](uint64_t cap) {
-                              uint64_t dat = 0; uint32_t rows = 0, stride = 0;
-                              if (!got_obj && cap_matches_name(cap, "ObjectParam") &&
-                                  find_param_data(cap, 0x118u, "OBJECT_PARAM_ST", &dat, &rows, &stride)) {
+                          int valid_ptrs = 0, param_seen = 0;
+                          char sample_types[3][48] = {{0}, {0}, {0}};
+                          std::unordered_set<uint64_t> seen;
+                          seen.reserve(4096);
+
+                          auto try_param_dat = [&](uint64_t dat) {
+                              char ptype[48];
+                              if (!read_param_type(dat, ptype)) return;
+                              if (param_seen < 3) std::memcpy(sample_types[param_seen], ptype, 48);
+                              param_seen++;
+                              uint16_t rows = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
+                              uint64_t r0 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x48);
+                              if (r0 < 0x40 || r0 > 0x04000000ULL || !page_ok(dat + r0)) return;
+                              uint32_t stride = 0;
+                              if (rows >= 2) {
+                                  uint64_t r1 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x60);
+                                  if (r1 <= r0 || (r1 - r0) > 0x2000) return;
+                                  stride = (uint32_t)(r1 - r0);
+                              }
+                              if (!got_obj && std::strcmp(ptype, "OBJECT_PARAM_ST") == 0 && (rows < 2 || stride == 0x118u)) {
                                   got_obj = 1;
                                   uint32_t mod = 0;
                                   for (uint32_t r = 0; r < rows; r++) {
@@ -1368,9 +1349,8 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                       *reinterpret_cast<volatile uint8_t*>(row + 0x0a9) = 0;   /* isUserPhysicForChrCollide = 0 */
                                       mod++;
                                   }
-                                  w64_log_error("[perf58] patched ObjectParam rows=%u breakables=%u stride=0x%x", rows, mod, stride);
-                              } else if (!got_lb && cap_matches_name(cap, "LoadBalancerParam") &&
-                                         find_param_data(cap, 0x50u, "LOAD_BALANCER_PARAM_ST", &dat, &rows, &stride)) {
+                                  w64_log_error("[perf59] patched ObjectParam rows=%u breakables=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_lb && std::strcmp(ptype, "LOAD_BALANCER_PARAM_ST") == 0 && (rows < 2 || stride == 0x50u)) {
                                   got_lb = 1;
                                   uint32_t mod = 0;
                                   for (uint32_t r = 0; r < rows; r++) {
@@ -1386,9 +1366,8 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                       }
                                       mod++;
                                   }
-                                  w64_log_error("[perf58] patched LoadBalancerParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                              } else if (!got_lbdd && !far_detail_off && cap_matches_name(cap, "LoadBalancerDrawDistScaleParam") &&
-                                         find_param_data(cap, 0x80u, "LOAD_BALANCER_DRAW_DIST_SCALE_PARAM_ST", &dat, &rows, &stride)) {
+                                  w64_log_error("[perf59] patched LoadBalancerParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_lbdd && !far_detail_off && std::strcmp(ptype, "LOAD_BALANCER_DRAW_DIST_SCALE_PARAM_ST") == 0 && (rows < 2 || stride == 0x80u)) {
                                   got_lbdd = 1;
                                   uint32_t mod = 0;
                                   for (uint32_t r = 0; r < rows; r++) {
@@ -1400,9 +1379,8 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                       }
                                       mod++;
                                   }
-                                  w64_log_error("[perf58] patched LoadBalancerDrawDistScaleParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                              } else if (!got_dec && cap_matches_name(cap, "DecalParam") &&
-                                         find_param_data(cap, 0xc0u, "DECAL_PARAM_ST", &dat, &rows, &stride)) {
+                                  w64_log_error("[perf59] patched LoadBalancerDrawDistScaleParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_dec && std::strcmp(ptype, "DECAL_PARAM_ST") == 0 && (rows < 2 || stride == 0xc0u)) {
                                   got_dec = 1;
                                   uint32_t mod = 0;
                                   for (uint32_t r = 0; r < rows; r++) {
@@ -1419,7 +1397,23 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                       *reinterpret_cast<volatile uint8_t*>(row + 0x0a2) = 1; /* bDistThinOutEnable = 1 */
                                       mod++;
                                   }
-                                  w64_log_error("[perf58] patched DecalParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                                  w64_log_error("[perf59] patched DecalParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              }
+                          };
+
+                          auto walk_node = [&](auto&& self, uint64_t ptr, int depth) -> void {
+                              if (depth > 3 || seen.size() >= 12000) return;
+                              if ((ptr & 7ULL) != 0 || !page_ok(ptr) || !seen.insert(ptr).second) return;
+                              try_param_dat(ptr);
+                              if (got_obj && got_lb && (got_lbdd || far_detail_off) && got_dec) return;
+                              if (depth == 3) return;
+                              uint32_t max_o = (depth == 0) ? 0x98u : 0x88u;
+                              for (uint32_t o = 0; o <= max_o; o += 8) {
+                                  if (!page_ok(ptr + o)) break;
+                                  uint64_t nxt = *reinterpret_cast<const volatile uint64_t*>(ptr + o);
+                                  if (nxt && (nxt & 7ULL) == 0 && page_ok(nxt)) {
+                                      self(self, nxt, depth + 1);
+                                  }
                               }
                           };
 
@@ -1429,18 +1423,11 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               uint64_t p = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
                               if (!p || (p & 7ULL) != 0 || !page_ok(p)) continue;
                               valid_ptrs++;
-                              try_cap(p);
-                              /* Also check 1-level ParamResCap* inside bucket/holder if p holds a pointer at +0x00/+0x08. */
-                              if (page_ok(p + 0x10)) {
-                                  uint64_t p0 = *reinterpret_cast<const volatile uint64_t*>(p);
-                                  if (p0 && (p0 & 7ULL) == 0 && p0 != p) try_cap(p0);
-                                  uint64_t p8 = *reinterpret_cast<const volatile uint64_t*>(p + 8);
-                                  if (p8 && (p8 & 7ULL) == 0 && p8 != p && p8 != p0) try_cap(p8);
-                              }
+                              walk_node(walk_node, p, 0);
                           }
-                          w64_log_error("[perf58c] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d nvma=%d max_hi=0x%llx ptrs=%d",
-                                        got_obj, got_lb, got_lbdd, far_detail_off, got_dec, nvma,
-                                        nvma > 0 ? (unsigned long long)vmas.back().hi : 0ULL, valid_ptrs);
+                          w64_log_error("[perf59] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d seen=%d samples=[%s,%s,%s] ptrs=%d",
+                                        got_obj, got_lb, got_lbdd, far_detail_off, got_dec, param_seen,
+                                        sample_types[0], sample_types[1], sample_types[2], valid_ptrs);
                       }
                   }
               }
