@@ -1239,9 +1239,47 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                   int lb_on = (!e_lb || e_lb[0] != '0') ? 1 : 0;
                   spr_done = 1;
                   if (lb_on) {
-                      auto page_ok = [](uint64_t a) -> bool {
-                          if (a < 0x10000ULL || a >= 0x0000800000000000ULL) return false;
-                          return msync(reinterpret_cast<void*>(a & ~4095ULL), 4096, MS_ASYNC) == 0;
+                      /* Build real readable/writable VMA table from /proc/self/maps so PROT_NONE
+                       * guest reservations (like 0x736e4964) can NEVER cause SIGSEGV. */
+                      struct VmaRange { uint64_t lo, hi; uint8_t rw; };
+                      static VmaRange vmas[4096];
+                      int nvma = 0;
+                      if (FILE* mf = std::fopen("/proc/self/maps", "r")) {
+                          char line[384];
+                          while (nvma < 4096 && std::fgets(line, sizeof(line), mf)) {
+                              unsigned long long lo = 0, hi = 0;
+                              char perms[8] = {0};
+                              if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && perms[0] == 'r') {
+                                  if (hi <= 0x140000000ULL) continue; /* skip low 32-bit/non-guest space */
+                                  vmas[nvma].lo = (uint64_t)lo;
+                                  vmas[nvma].hi = (uint64_t)hi;
+                                  vmas[nvma].rw = (perms[1] == 'w') ? 2 : 1;
+                                  nvma++;
+                              }
+                          }
+                          std::fclose(mf);
+                      }
+                      auto page_ok = [&](uint64_t a) -> bool {
+                          if (a < 0x140000000ULL || a >= 0x0000800000000000ULL) return false;
+                          int l = 0, r = nvma - 1;
+                          while (l <= r) {
+                              int m = (l + r) >> 1;
+                              if (a < vmas[m].lo) r = m - 1;
+                              else if (a >= vmas[m].hi) l = m + 1;
+                              else return true;
+                          }
+                          return false;
+                      };
+                      auto page_rw = [&](uint64_t a) -> bool {
+                          if (a < 0x140000000ULL || a >= 0x0000800000000000ULL) return false;
+                          int l = 0, r = nvma - 1;
+                          while (l <= r) {
+                              int m = (l + r) >> 1;
+                              if (a < vmas[m].lo) r = m - 1;
+                              else if (a >= vmas[m].hi) l = m + 1;
+                              else return vmas[m].rw == 2;
+                          }
+                          return false;
                       };
                       auto match_u16 = [&](uint64_t ptr, const char* ascii) -> bool {
                           if ((ptr & 1ULL) != 0 || !page_ok(ptr)) return false;
@@ -1317,7 +1355,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   for (uint32_t r = 0; r < rows; r++) {
                                       uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
                                       uint64_t row = dat + roff;
-                                      if (!page_ok(row) || !page_ok(row + 0x117)) continue;
+                                      if (!page_rw(row) || !page_rw(row + 0x117)) continue;
                                       int16_t hp = *reinterpret_cast<const volatile int16_t*>(row + 0x000);
                                       if (hp <= 0) continue; /* never touch indestructible doors/bridges/ladders */
                                       volatile uint8_t* f0a = reinterpret_cast<volatile uint8_t*>(row + 0x00a);
@@ -1336,7 +1374,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   for (uint32_t r = 0; r < rows; r++) {
                                       uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
                                       uint64_t row = dat + roff;
-                                      if (!page_ok(row) || !page_ok(row + 0x4f)) continue;
+                                      if (!page_rw(row) || !page_rw(row + 0x4f)) continue;
                                       *reinterpret_cast<volatile float*>(row + 0x000) = 58.0f; /* lowerFpsThreshold */
                                       *reinterpret_cast<volatile float*>(row + 0x004) = 60.0f; /* upperFpsThreshold */
                                       *reinterpret_cast<volatile uint32_t*>(row + 0x008) = 1u; /* lowerFpsContinousCount */
@@ -1354,7 +1392,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   for (uint32_t r = 0; r < rows; r++) {
                                       uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
                                       uint64_t row = dat + roff;
-                                      if (!page_ok(row) || !page_ok(row + 0x7f)) continue;
+                                      if (!page_rw(row) || !page_rw(row + 0x7f)) continue;
                                       for (uint32_t lv = 0; lv <= 20; lv++) {
                                           *reinterpret_cast<volatile float*>(row + lv * 4) = (lv < 10) ? 0.70f : 0.55f;
                                       }
@@ -1368,7 +1406,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   for (uint32_t r = 0; r < rows; r++) {
                                       uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
                                       uint64_t row = dat + roff;
-                                      if (!page_ok(row) || !page_ok(row + 0xbf)) continue;
+                                      if (!page_rw(row) || !page_rw(row + 0xbf)) continue;
                                       volatile uint32_t* fl = reinterpret_cast<volatile uint32_t*>(row + 0x024);
                                       *fl = (*fl & ~(1u << 17)); /* usePom = 0 */
                                       *reinterpret_cast<volatile uint8_t*>(row + 0x093) = 1; /* bLifeEnable = 1 */
