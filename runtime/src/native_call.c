@@ -33,7 +33,8 @@ int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, c
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 
 enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
-       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_IB, NK_STATE_CLEAR, NK_STATE_EXEC_CL };
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CLEAR, NK_STATE_EXEC_CL, NK_STATE_VSCB1, NK_STATE_PSCB1 };
 
 /* ---- the native images: code ranges (call targets), whole ranges (vtables) ----
  * dxvk-modern-v2 (adapted from ROTTR; its CI #36 device crash):
@@ -151,7 +152,30 @@ int w64_native_image(uint64_t va)
 #define KBITS 14
 static struct { uint64_t key; int kind; } g_kinds[1 << KBITS];
 static pthread_mutex_t g_kmu = PTHREAD_MUTEX_INITIALIZER;
-static __thread struct { uint64_t fn; int kind; } t_kcache[512] /* ROTTR CI30: 64 collided among hot COM methods */;
+typedef struct {
+    uint64_t ctx;
+    uint32_t epoch;
+    uint32_t valid;
+    uint32_t topo;
+    uint32_t stencil_ref;
+    uint32_t ib_fmt;
+    uint32_t ib_off;
+    uint32_t bs_mask;
+    uint32_t bs_fac[4];
+    uint64_t vs, ps, gs, il, rs, dss, bs, ib;
+    uint64_t vs_cb[14];
+    uint64_t ps_cb[14];
+    uint64_t vs_smp[16];
+    uint64_t ps_smp[16];
+    uint64_t hits, total;
+} d3d_sc_t;
+
+typedef struct {
+    struct { uint64_t fn; int kind; } kcache[512]; /* ROTTR CI30: 64 collided among hot COM methods */
+    d3d_sc_t sc;
+} nc_tls_t;
+static __thread nc_tls_t t_nc;
+#define t_kcache (t_nc.kcache)
 static int kind_of(CPU *c, uint64_t fn)
 {
     uint32_t ci = (uint32_t)((fn >> 4) ^ (fn >> 13)) & 511u;
@@ -188,25 +212,12 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-/* Perf #51: Per-frame D3D11 immediate-context redundant state filter.
- * Only active on the immediate context (g_imm_ctx), invalidated on ClearState,
- * ExecuteCommandList, and every Present so bound objects stay AddRef'd by DXVK
- * for the entire cached lifetime. Zero visual change. */
+/* Perf #54: Cache-line isolated epoch + single-TLS D3D11 redundant state filter
+ * for BOTH immediate and deferred contexts (13 state setters + CB1 invalidation).
+ * Zero cross-core false sharing on g_d3d_epoch; stats flushed only on Present or every 65536 calls. */
 static _Atomic(void *) g_d3d11_imm_ctx = NULL;
-static _Atomic uint32_t g_d3d_epoch = 1;
-typedef struct {
-    uint64_t ctx;
-    uint32_t epoch;
-    uint32_t valid;
-    uint32_t topo;
-    uint32_t stencil_ref;
-    uint32_t ib_fmt;
-    uint32_t ib_off;
-    uint64_t vs, ps, il, rs, dss, ib;
-    uint64_t hits, total;
-} d3d_sc_t;
-static __thread d3d_sc_t t_d3d_sc;
-static _Atomic uint64_t g_sc_hits = 0;
+static _Atomic uint32_t g_d3d_epoch __attribute__((aligned(64))) = 1;
+static _Atomic uint64_t g_sc_hits __attribute__((aligned(64))) = 0;
 static _Atomic uint64_t g_sc_total = 0;
 
 static inline void w64_sc_flush_stats(d3d_sc_t *sc)
@@ -227,36 +238,61 @@ void w64_native_set_imm_ctx(void *ctx)
 void w64_native_on_present(void)
 {
     atomic_fetch_add_explicit(&g_d3d_epoch, 1, memory_order_relaxed);
-    t_d3d_sc.valid = 0;
-    w64_sc_flush_stats(&t_d3d_sc);
+    t_nc.sc.valid = 0;
+    w64_sc_flush_stats(&t_nc.sc);
 }
 
-/* Perf #53: Per-thread D3D11 redundant state filter for BOTH immediate and deferred contexts.
- * Invalidated on context switch, frame epoch (Present), ClearState, ExecuteCommandList, and
- * FinishCommandList so bound objects stay valid for the entire cached lifetime. */
-static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t fn, uint64_t *rax_out)
+static inline void w64_sc_reset(d3d_sc_t *sc, uint64_t ctx, uint32_t ep)
+{
+    sc->ctx = ctx;
+    sc->epoch = ep;
+    sc->vs = sc->ps = sc->gs = sc->il = sc->rs = sc->dss = sc->bs = sc->ib = ~0ull;
+    sc->topo = ~0u;
+    sc->stencil_ref = ~0u;
+    sc->ib_fmt = ~0u;
+    sc->ib_off = ~0u;
+    sc->bs_mask = ~0u;
+    sc->bs_fac[0] = sc->bs_fac[1] = sc->bs_fac[2] = sc->bs_fac[3] = ~0u;
+    memset(sc->vs_cb, 0xff, sizeof(sc->vs_cb));
+    memset(sc->ps_cb, 0xff, sizeof(sc->ps_cb));
+    memset(sc->vs_smp, 0xff, sizeof(sc->vs_smp));
+    memset(sc->ps_smp, 0xff, sizeof(sc->ps_smp));
+    sc->valid = 1;
+}
+
+static inline int w64_sc_check_slots(uint64_t *arr, uint32_t cap, uint32_t slot, uint32_t num, const uint64_t *ptrs)
+{
+    if (num == 0) return 1;
+    if (slot >= cap || num > cap - slot) return 0;
+    if (!ptrs) {
+        int same = 1;
+        for (uint32_t i = 0; i < num; i++) {
+            if (arr[slot + i] != 0) { same = 0; arr[slot + i] = 0; }
+        }
+        return same;
+    }
+    int same = 1;
+    for (uint32_t i = 0; i < num; i++) {
+        uint64_t v = ptrs[i];
+        if (arr[slot + i] != v) { same = 0; arr[slot + i] = v; }
+    }
+    return same;
+}
+
+static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t fn, uint64_t *rax_out)
 {
     if (__builtin_expect(a0 != 0, 1)) {
-        d3d_sc_t *sc = &t_d3d_sc;
-        if (kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL) {
+        if (__builtin_expect(kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL, 0)) {
             sc->valid = 0;
-            w64_sc_flush_stats(sc);
             *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
             return 1;
         }
         uint32_t ep = atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed);
-        if (!sc->valid || sc->ctx != a0 || sc->epoch != ep) {
-            sc->ctx = a0;
-            sc->epoch = ep;
-            sc->vs = sc->ps = sc->il = sc->rs = sc->dss = sc->ib = ~0ull;
-            sc->topo = ~0u;
-            sc->stencil_ref = ~0u;
-            sc->ib_fmt = ~0u;
-            sc->ib_off = ~0u;
-            sc->valid = 1;
+        if (__builtin_expect(!sc->valid || sc->ctx != a0 || sc->epoch != ep, 0)) {
+            w64_sc_reset(sc, a0, ep);
         }
         sc->total++;
-        if (__builtin_expect(sc->total >= 4096, 0)) {
+        if (__builtin_expect((sc->total & 65535u) == 0, 0)) {
             w64_sc_flush_stats(sc);
         }
         switch (kind) {
@@ -276,6 +312,14 @@ static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_
                 sc->ps = ~0ull;
             }
             break;
+        case NK_STATE_GS:
+            if ((uint32_t)a3 == 0) {
+                if (sc->gs == a1) { sc->hits++; *rax_out = 0; return 1; }
+                sc->gs = a1;
+            } else {
+                sc->gs = ~0ull;
+            }
+            break;
         case NK_STATE_IL:
             if (sc->il == a1) { sc->hits++; *rax_out = 0; return 1; }
             sc->il = a1;
@@ -293,11 +337,49 @@ static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_
             sc->dss = a1;
             sc->stencil_ref = (uint32_t)a2;
             break;
+        case NK_STATE_BS: {
+            uint32_t bf[4];
+            if (a2) {
+                memcpy(bf, (const void *)(uintptr_t)a2, 16);
+            } else {
+                bf[0] = bf[1] = bf[2] = bf[3] = 0x3f800000u; /* 1.0f */
+            }
+            if (sc->bs == a1 && sc->bs_mask == (uint32_t)a3 &&
+                sc->bs_fac[0] == bf[0] && sc->bs_fac[1] == bf[1] &&
+                sc->bs_fac[2] == bf[2] && sc->bs_fac[3] == bf[3]) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            sc->bs = a1;
+            sc->bs_mask = (uint32_t)a3;
+            sc->bs_fac[0] = bf[0]; sc->bs_fac[1] = bf[1];
+            sc->bs_fac[2] = bf[2]; sc->bs_fac[3] = bf[3];
+            break;
+        }
         case NK_STATE_IB:
             if (sc->ib == a1 && sc->ib_fmt == (uint32_t)a2 && sc->ib_off == (uint32_t)a3) { sc->hits++; *rax_out = 0; return 1; }
             sc->ib = a1;
             sc->ib_fmt = (uint32_t)a2;
             sc->ib_off = (uint32_t)a3;
+            break;
+        case NK_STATE_VSCB:
+            if (w64_sc_check_slots(sc->vs_cb, 14, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_PSCB:
+            if (w64_sc_check_slots(sc->ps_cb, 14, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_VSSMP:
+            if (w64_sc_check_slots(sc->vs_smp, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_PSSMP:
+            if (w64_sc_check_slots(sc->ps_smp, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
             break;
         default:
             break;
@@ -347,11 +429,15 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         return 1;
     }
     if (__builtin_expect(kind >= NK_STATE_VS && kind <= NK_STATE_EXEC_CL, 0)) {
-        w64_d3d_state_call(kind, r[1], r[2], r[8], r[9], fn, &r[0]);
+        w64_d3d_state_call(&t_nc.sc, kind, r[1], r[2], r[8], r[9], fn, &r[0]);
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_REG8, 0)) {
+    if (__builtin_expect(kind == NK_REG8 || kind == NK_STATE_VSCB1 || kind == NK_STATE_PSCB1, 0)) {
+        if (kind == NK_STATE_VSCB1 && t_nc.sc.valid && t_nc.sc.ctx == r[1])
+            memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
+        else if (kind == NK_STATE_PSCB1 && t_nc.sc.valid && t_nc.sc.ctx == r[1])
+            memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
         uint64_t sp = r[4];
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
@@ -379,11 +465,15 @@ void w64_native_call(CPU *c, uint64_t fn)
         return;
     }
     if (__builtin_expect(kind >= NK_STATE_VS && kind <= NK_STATE_EXEC_CL, 0)) {
-        w64_d3d_state_call(kind, c->rcx, c->rdx, c->r8, c->r9, fn, &c->rax);
+        w64_d3d_state_call(&t_nc.sc, kind, c->rcx, c->rdx, c->r8, c->r9, fn, &c->rax);
         c->rsp += 8;
         return;
     }
-    if (__builtin_expect(kind == NK_REG8, 0)) {
+    if (__builtin_expect(kind == NK_REG8 || kind == NK_STATE_VSCB1 || kind == NK_STATE_PSCB1, 0)) {
+        if (kind == NK_STATE_VSCB1 && t_nc.sc.valid && t_nc.sc.ctx == c->rcx)
+            memset(t_nc.sc.vs_cb, 0xff, sizeof(t_nc.sc.vs_cb));
+        else if (kind == NK_STATE_PSCB1 && t_nc.sc.valid && t_nc.sc.ctx == c->rcx)
+            memset(t_nc.sc.ps_cb, 0xff, sizeof(t_nc.sc.ps_cb));
         uint64_t sp = c->rsp;
         c->rax = ((ncall8_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9,
                                            rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));

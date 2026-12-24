@@ -56,7 +56,8 @@ void w64_prof_dump_and_reset(void);
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
-       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_IB, NK_STATE_CLEAR, NK_STATE_EXEC_CL };
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CLEAR, NK_STATE_EXEC_CL, NK_STATE_VSCB1, NK_STATE_PSCB1 };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -530,24 +531,24 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     if ((k = probe<IDXGIFactory>(self, fn, factory, 3))) return k;
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)
     static const Slot ctx_fast[] = {
-        { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_STATE_VSCB },
         { vidx(&ID3D11DeviceContext::PSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetShader), NK_STATE_PS },
-        { vidx(&ID3D11DeviceContext::PSSetSamplers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::PSSetSamplers), NK_STATE_PSSMP },
         { vidx(&ID3D11DeviceContext::VSSetShader), NK_STATE_VS },
         { vidx(&ID3D11DeviceContext::DrawIndexed), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Draw), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Unmap), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_STATE_PSCB },
         { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_STATE_IL },
         { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_STATE_IB },
         { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::GSSetShader), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::GSSetShader), NK_STATE_GS },
         { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_STATE_TOPO },
         { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::VSSetSamplers), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::VSSetSamplers), NK_STATE_VSSMP },
         { vidx(&ID3D11DeviceContext::OMSetRenderTargets), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_STATE_BS },
         { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_STATE_DS },
         { vidx(&ID3D11DeviceContext::RSSetState), NK_STATE_RS },
         { vidx(&ID3D11DeviceContext::RSSetViewports), NK_REG4 },
@@ -592,8 +593,8 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::DrawInstanced), NK_REG8 },
         { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_REG8 },
-        { vidx(&ID3D11DeviceContext1::VSSetConstantBuffers1), NK_REG8 },
-        { vidx(&ID3D11DeviceContext1::PSSetConstantBuffers1), NK_REG8 },
+        { vidx(&ID3D11DeviceContext1::VSSetConstantBuffers1), NK_STATE_VSCB1 },
+        { vidx(&ID3D11DeviceContext1::PSSetConstantBuffers1), NK_STATE_PSCB1 },
         { vidx(&ID3D11DeviceContext1::CSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::GSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::HSSetConstantBuffers1), NK_REG8 },
