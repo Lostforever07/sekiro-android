@@ -313,32 +313,109 @@ pub fn arm_tso_mode() -> u32 {
 /// Identify synchronization functions (containing LOCK/XCHG-mem/CMPXCHG/XADD/PAUSE/FENCE)
 /// and invariant spin-wait basic blocks (small self-looping blocks polling an invariant
 /// memory address without writing memory or advancing the pointer).
-fn compute_sync_profile(decoded: &DecodedFunction) -> (bool, HashSet<u64>) {
-    let mut is_sync_func = false;
+/// Return true when a function sets up RBP as an immutable frame pointer
+/// (`mov rbp, rsp` or `lea rbp, [rsp+imm]`) and never writes RBP elsewhere
+/// (except epilogue `pop rbp` / `leave`).
+fn has_immutable_frame_pointer(decoded: &DecodedFunction) -> bool {
+    let mut saw_setup = false;
     for ins in decoded.instructions.values() {
         let m = ins.mnemonic();
-        if ins.has_lock_prefix()
-            || matches!(
-                m,
-                Mnemonic::Pause
-                    | Mnemonic::Mfence
-                    | Mnemonic::Sfence
-                    | Mnemonic::Lfence
-                    | Mnemonic::Cmpxchg
-                    | Mnemonic::Cmpxchg16b
-                    | Mnemonic::Xadd
-            )
-            || (m == Mnemonic::Xchg
-                && (ins.op0_kind() == OpKind::Memory || ins.op1_kind() == OpKind::Memory))
+        if m == Mnemonic::Push || m == Mnemonic::Pop || m == Mnemonic::Leave {
+            continue;
+        }
+        if matches!(m, Mnemonic::Enter) {
+            return false;
+        }
+        if matches!(m, Mnemonic::Xchg | Mnemonic::Xadd)
+            && ins.op_count() >= 2
+            && ins.op1_kind() == OpKind::Register
+            && matches!(ins.op1_register(), Register::RBP | Register::EBP | Register::BP | Register::BPL)
         {
-            is_sync_func = true;
+            return false;
+        }
+        if ins.op_count() == 0 || ins.op0_kind() != OpKind::Register {
+            continue;
+        }
+        let dst = ins.op0_register();
+        if matches!(dst, Register::RBP | Register::EBP | Register::BP | Register::BPL) {
+            let is_rsp_mov = m == Mnemonic::Mov
+                && dst == Register::RBP
+                && ins.op1_kind() == OpKind::Register
+                && ins.op1_register() == Register::RSP;
+            let is_rsp_lea = m == Mnemonic::Lea
+                && dst == Register::RBP
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == Register::RSP
+                && ins.memory_index() == Register::None;
+            if is_rsp_mov || is_rsp_lea {
+                saw_setup = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_setup
+}
+
+#[inline]
+fn is_sync_insn(ins: &Instruction) -> bool {
+    let m = ins.mnemonic();
+    ins.has_lock_prefix()
+        || matches!(
+            m,
+            Mnemonic::Pause
+                | Mnemonic::Mfence
+                | Mnemonic::Sfence
+                | Mnemonic::Lfence
+                | Mnemonic::Cmpxchg
+                | Mnemonic::Cmpxchg16b
+                | Mnemonic::Xadd
+        )
+        || (m == Mnemonic::Xchg
+            && (ins.op0_kind() == OpKind::Memory || ins.op1_kind() == OpKind::Memory))
+}
+
+fn compute_sync_profile(decoded: &DecodedFunction) -> (bool, HashSet<u64>, bool) {
+    let mut has_any_sync = false;
+    for ins in decoded.instructions.values() {
+        if is_sync_insn(ins) {
+            has_any_sync = true;
             break;
         }
     }
+    let is_frame_ptr = has_immutable_frame_pointer(decoded);
 
+    // Perf #55 (tso=t2+): Small sync helpers (<= 6 basic blocks or <= 40 insns) stay
+    // full-function strict sync. Larger functions only upgrade the basic blocks that
+    // actually contain a LOCK/atomic/fence/PAUSE/mem-XCHG instruction, avoiding
+    // LDAPR/STLR + alignment branches across hundreds of unrelated instructions.
     let mut spin_blocks = HashSet::new();
-    if is_sync_func {
-        return (true, spin_blocks);
+    let is_small_func = decoded.block_starts.len() <= 6 || decoded.instructions.len() <= 40;
+    if has_any_sync && is_small_func {
+        return (true, spin_blocks, is_frame_ptr);
+    }
+
+    if has_any_sync {
+        let mut bstarts: Vec<u64> = decoded
+            .block_starts
+            .iter()
+            .copied()
+            .filter(|s| decoded.instructions.contains_key(s))
+            .collect();
+        bstarts.sort_unstable();
+        for &start in &bstarts {
+            let mut pc = start;
+            while let Some(ins) = decoded.instructions.get(&pc) {
+                if pc != start && decoded.block_starts.contains(&pc) {
+                    break;
+                }
+                if is_sync_insn(ins) {
+                    spin_blocks.insert(start);
+                    break;
+                }
+                pc = ins.next_ip();
+            }
+        }
     }
 
     let mut factory = InstructionInfoFactory::new();
@@ -426,7 +503,7 @@ fn compute_sync_profile(decoded: &DecodedFunction) -> (bool, HashSet<u64>) {
         }
     }
 
-    (false, spin_blocks)
+    (false, spin_blocks, is_frame_ptr)
 }
 
 /// Exact CFG backwards liveness pass for arithmetic RFLAGS (`CF|PF|AF|ZF|SF|OF`).
@@ -1430,8 +1507,10 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) identity_mem: bool,
     pub(crate) arm_tso_mode: u32,
     pub(crate) is_sync_func: bool,
+    pub(crate) is_frame_ptr: bool,
     pub(crate) cur_blk_is_spin: bool,
     pub(crate) cur_blk_dirty_store: bool,
+    pub(crate) pending_dirty_blocks: HashSet<u64>,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
     pub(crate) cur_live_flags: u32,
     pub(crate) cur_post_call_gprs: u16,
@@ -1740,6 +1819,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ins.memory_base() {
             // Thread-private stack never needs cross-core TSO barriers.
             Register::RSP => (false, false),
+            // Perf #55 (tso=t2+): Immutable RBP frame pointer also targets thread-private stack.
+            Register::RBP if self.is_frame_ptr => (false, false),
             // RIP-relative addresses are compile-time constants: skip RO sections (.rdata/.text),
             // order writable globals (.data/.bss) without a runtime alignment branch if aligned.
             Register::RIP => {
@@ -2317,12 +2398,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn emit_cond_branch(&mut self, taken: Value, target: u64, next_pc: u64, pc: u64) {
-        self.flush_blk_tso_store();
+        let fall_blk = self.blocks.get(&next_pc).copied();
+        let tgt_blk = self.blocks.get(&target).copied();
+        let can_defer = self.arm_tso_mode == 2
+            && !self.is_sync_func
+            && !self.cur_blk_is_spin
+            && tgt_blk.is_some()
+            && fall_blk.is_some()
+            && target > pc
+            && next_pc > pc;
+        if can_defer {
+            // Perf #55 (tso=t2+): Defer DMB ISHST across internal forward diamond branches.
+            if self.cur_blk_dirty_store {
+                self.pending_dirty_blocks.insert(target);
+                self.pending_dirty_blocks.insert(next_pc);
+                self.cur_blk_dirty_store = false;
+            }
+        } else {
+            self.flush_blk_tso_store();
+        }
         if target <= pc {
             self.emit_poll_backedge();
         }
-        let fall_blk = self.blocks.get(&next_pc).copied();
-        let tgt_blk = self.blocks.get(&target).copied();
         match (tgt_blk, fall_blk) {
             (Some(tb), Some(fb)) => {
                 self.b.ins().brif(taken, tb, &[], fb, &[]);
@@ -3481,19 +3578,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Jmp => {
-                self.flush_blk_tso_store();
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let target = ins.near_branch_target();
-                    if target <= pc {
-                        self.emit_poll_backedge();
-                    }
                     if let Some(&tb) = self.blocks.get(&target) {
+                        let can_defer = self.arm_tso_mode == 2
+                            && !self.is_sync_func
+                            && !self.cur_blk_is_spin
+                            && target > pc;
+                        if can_defer {
+                            if self.cur_blk_dirty_store {
+                                self.pending_dirty_blocks.insert(target);
+                                self.cur_blk_dirty_store = false;
+                            }
+                        } else {
+                            self.flush_blk_tso_store();
+                        }
+                        if target <= pc {
+                            self.emit_poll_backedge();
+                        }
                         self.b.ins().jump(tb, &[]);
                     } else {
+                        self.flush_blk_tso_store();
                         let tv = self.b.ins().iconst(types::I64, target as i64);
                         self.emit_tail(tv);
                     }
                 } else {
+                    self.flush_blk_tso_store();
                     let tv = self.read_op(ins, 0, 8);
                     self.emit_tail(tv);
                 }
@@ -4402,10 +4512,10 @@ pub fn compile_function_for_isa_with_tso(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     tso_mode: u32,
 ) -> Result<CompiledCode, String> {
-    let (is_sync_func, spin_blocks) = if tso_mode != 0 && tso_mode < 3 {
+    let (is_sync_func, spin_blocks, is_frame_ptr) = if tso_mode != 0 && tso_mode < 3 {
         compute_sync_profile(decoded)
     } else {
-        (false, HashSet::new())
+        (false, HashSet::new(), false)
     };
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
     let usage = compute_function_usage(decoded, &live_flags);
@@ -4492,8 +4602,10 @@ pub fn compile_function_for_isa_with_tso(
             identity_mem,
             arm_tso_mode: tso_mode,
             is_sync_func,
+            is_frame_ptr,
             cur_blk_is_spin: false,
             cur_blk_dirty_store: false,
+            pending_dirty_blocks: HashSet::new(),
             ro_ranges: decoded.ro_ranges.clone(),
             cur_live_flags: ALL_ARITH_FLAGS,
             cur_post_call_gprs: usage.used_gprs,
@@ -4530,7 +4642,10 @@ pub fn compile_function_for_isa_with_tso(
             let blk = lower.blocks[&start_pc];
             lower.b.switch_to_block(blk);
             lower.cur_blk_is_spin = spin_blocks.contains(&start_pc);
-            lower.cur_blk_dirty_store = false;
+            lower.cur_blk_dirty_store = lower.pending_dirty_blocks.remove(&start_pc);
+            if lower.cur_blk_is_spin && lower.cur_blk_dirty_store {
+                lower.flush_blk_tso_store();
+            }
 
             let mut pc = start_pc;
             let mut terminated = false;
@@ -4538,8 +4653,19 @@ pub fn compile_function_for_isa_with_tso(
 
             while let Some(ins) = decoded.instructions.get(&pc) {
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
-                    // Fallthrough into next basic block
-                    lower.flush_blk_tso_store();
+                    // Fallthrough into next basic block (defer DMB ISHST forward in tso=t2+)
+                    if lower.arm_tso_mode == 2
+                        && !lower.is_sync_func
+                        && !lower.cur_blk_is_spin
+                        && pc > start_pc
+                    {
+                        if lower.cur_blk_dirty_store {
+                            lower.pending_dirty_blocks.insert(pc);
+                            lower.cur_blk_dirty_store = false;
+                        }
+                    } else {
+                        lower.flush_blk_tso_store();
+                    }
                     let next_blk = lower.blocks[&pc];
                     if !identity_mem && steps_in_blk > 0 {
                         let s = lower.b.ins().load(types::I64, mf_trusted(), lower.cpu, 424);
