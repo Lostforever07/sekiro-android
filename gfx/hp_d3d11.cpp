@@ -1034,9 +1034,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     }
                     if (max_f > min_f && min_f > 0) {
                         const char* e_pin = getenv("W64_PIN_PRIME");
-                        /* Perf #58: default allows top-cluster big cores (>=75% max_f) so render-tid
-                         * is not trapped on one thermally-throttled prime core; W64_PIN_PRIME=1 locks prime. */
-                        int pin_prime = (e_pin && e_pin[0] == '1') ? 1 : 0;
+                        /* Perf #58c: restore #57b prime-core-only (0x80) default for render-tid;
+                         * 0xfc slowed menu thr-cpu +55% (4.9->7.6ms) and gameplay +30%. Set W64_PIN_PRIME=0 for cluster. */
+                        int pin_prime = (!e_pin || e_pin[0] != '0') ? 1 : 0;
                         int prime_cnt = 0;
                         for (long c = 0; c < ncpu; c++) {
                             if (freqs[c] == max_f) prime_cnt++;
@@ -1091,9 +1091,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     if (adpf_set_threads(adpf_sess, all, cnt) == 0) {
                         w64_log_error("[perf] adpf setThreads count=%u (render=%d)", cnt, render_tid);
                     }
-                    /* Perf #58: keep active guest worker threads off tiny efficiency cores. */
+                    /* Perf #58c: worker affinity off by default (forcing 15 workers onto big cores
+                     * fought render-tid and spiked proc-cpu to 172ms/4.5x). Set W64_WORKER_AFFINITY=1 to enable. */
                     const char* e_wa = getenv("W64_WORKER_AFFINITY");
-                    if (!e_wa || e_wa[0] != '0') {
+                    if (e_wa && e_wa[0] == '1') {
                         long ncpu_w = sysconf(_SC_NPROCESSORS_CONF);
                         if (ncpu_w > 2 && ncpu_w <= 64) {
                             long wf[64] = {0}, wmin = 0, wmax = 0;
@@ -1242,23 +1243,21 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       /* Build real readable/writable VMA table from /proc/self/maps so PROT_NONE
                        * guest reservations (like 0x736e4964) can NEVER cause SIGSEGV. */
                       struct VmaRange { uint64_t lo, hi; uint8_t rw; };
-                      static VmaRange vmas[4096];
-                      int nvma = 0;
+                      std::vector<VmaRange> vmas;
+                      vmas.reserve(16384);
                       if (FILE* mf = std::fopen("/proc/self/maps", "r")) {
                           char line[384];
-                          while (nvma < 4096 && std::fgets(line, sizeof(line), mf)) {
+                          while (std::fgets(line, sizeof(line), mf)) {
                               unsigned long long lo = 0, hi = 0;
                               char perms[8] = {0};
                               if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && perms[0] == 'r') {
                                   if (hi <= 0x140000000ULL) continue; /* skip low 32-bit/non-guest space */
-                                  vmas[nvma].lo = (uint64_t)lo;
-                                  vmas[nvma].hi = (uint64_t)hi;
-                                  vmas[nvma].rw = (perms[1] == 'w') ? 2 : 1;
-                                  nvma++;
+                                  vmas.push_back({(uint64_t)lo, (uint64_t)hi, (uint8_t)((perms[1] == 'w') ? 2 : 1)});
                               }
                           }
                           std::fclose(mf);
                       }
+                      int nvma = (int)vmas.size();
                       auto page_ok = [&](uint64_t a) -> bool {
                           if (a < 0x140000000ULL || a >= 0x0000800000000000ULL) return false;
                           int l = 0, r = nvma - 1;
@@ -1343,9 +1342,12 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                           return false;
                       };
 
+                      const char* e_lod = getenv("W64_GFX_LOD_LOW");
+                      int far_detail_off = (e_lod && e_lod[0] == '1') ? 1 : 0;
                       uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
                       if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
                           int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0;
+                          int valid_ptrs = 0;
                           auto try_cap = [&](uint64_t cap) {
                               uint64_t dat = 0; uint32_t rows = 0, stride = 0;
                               if (!got_obj && cap_matches_name(cap, "ObjectParam") &&
@@ -1385,7 +1387,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                       mod++;
                                   }
                                   w64_log_error("[perf58] patched LoadBalancerParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                              } else if (!got_lbdd && cap_matches_name(cap, "LoadBalancerDrawDistScaleParam") &&
+                              } else if (!got_lbdd && !far_detail_off && cap_matches_name(cap, "LoadBalancerDrawDistScaleParam") &&
                                          find_param_data(cap, 0x80u, "LOAD_BALANCER_DRAW_DIST_SCALE_PARAM_ST", &dat, &rows, &stride)) {
                                   got_lbdd = 1;
                                   uint32_t mod = 0;
@@ -1421,11 +1423,12 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               }
                           };
 
-                          for (uint32_t off = 0x40; off < 0x3000; off += 8) {
-                              if (got_obj && got_lb && got_lbdd && got_dec) break;
+                          for (uint32_t off = 0x40; off < 0x4000; off += 8) {
+                              if (got_obj && got_lb && (got_lbdd || far_detail_off) && got_dec) break;
                               if (!page_ok(spr0 + off)) break;
                               uint64_t p = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
                               if (!p || (p & 7ULL) != 0 || !page_ok(p)) continue;
+                              valid_ptrs++;
                               try_cap(p);
                               /* Also check 1-level ParamResCap* inside bucket/holder if p holds a pointer at +0x00/+0x08. */
                               if (page_ok(p + 0x10)) {
@@ -1435,8 +1438,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   if (p8 && (p8 & 7ULL) == 0 && p8 != p && p8 != p0) try_cap(p8);
                               }
                           }
-                          w64_log_error("[perf58] SoloParamRepo scan done obj=%d lb=%d lbdd=%d dec=%d",
-                                        got_obj, got_lb, got_lbdd, got_dec);
+                          w64_log_error("[perf58c] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d nvma=%d max_hi=0x%llx ptrs=%d",
+                                        got_obj, got_lb, got_lbdd, far_detail_off, got_dec, nvma,
+                                        nvma > 0 ? (unsigned long long)vmas.back().hi : 0ULL, valid_ptrs);
                       }
                   }
               }
