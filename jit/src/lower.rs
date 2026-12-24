@@ -2507,7 +2507,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 2 => FloatCC::UnorderedOrLessThan,        // B/C (CF=1)
                 3 => FloatCC::GreaterThanOrEqual,         // AE/NB (CF=0, ordered)
                 4 => FloatCC::UnorderedOrEqual,           // E/Z (ZF=1)
-                5 => FloatCC::LessThanOrGreaterThan,      // NE/NZ (ZF=0, ordered)
+                5 => FloatCC::OrderedNotEqual,      // NE/NZ (ZF=0, ordered)
                 6 => FloatCC::UnorderedOrLessThanOrEqual, // BE/NA (CF=1 || ZF=1)
                 7 => FloatCC::GreaterThan,                // A/NBE (CF=0 && ZF=0, ordered)
                 10 => FloatCC::Unordered,                 // P/PE (PF=1)
