@@ -1428,6 +1428,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) df: Variable,
     pub(crate) blocks: HashMap<u64, Block>,
     pub(crate) identity_mem: bool,
+    pub(crate) allow_direct_tail: bool,
     pub(crate) arm_tso_mode: u32,
     pub(crate) is_sync_func: bool,
     pub(crate) cur_blk_is_spin: bool,
@@ -1866,8 +1867,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.cur_blk_dirty_store = true;
                     return;
                 }
-                if size == 1 || _known_aligned {
-                    // Single-instruction STLR for sync/spin functions: byte and aligned RIP globals never SIGBUS.
+                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
+                let need_align_chk = fn_va >= 0x180000000
+                    || matches!(fn_va, 0x142387f70 | 0x141b646f0 | 0x1414306a0 | 0x14011f510 | 0x141c95750);
+                if size == 1 || _known_aligned || !need_align_chk {
+                    // Perf #52: Bare STLR for sekiro.exe sync/spin stores (mirrors mem_load_ex):
+                    // hardware LSE2 handles unaligned within 16B; android_main.c SIGBUS handler emulates 16B-crossing faults.
                     self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
                     return;
                 }
@@ -2202,6 +2207,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().return_(&[rc]);
     }
 
+    /// Perf #52: Direct-linked tail call for small non-looping MSVC thunks/wrappers.
+    /// Avoids SE_TAIL_PENDING bounce + FinishNtCallFast + TLS cache lookup while keeping
+    /// the caller on its direct-link fast path.
+    pub(crate) fn emit_tail_direct_linked(&mut self, target_va: u64) {
+        self.flush_blk_tso_store();
+        self.flush_state_to_cpu();
+        let fn_addr = self.direct_target_ptr(target_va);
+        let call = self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
+        let rc = self.b.inst_results(call)[0];
+        self.b.ins().return_(&[rc]);
+    }
+
     pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
         self.flush_blk_tso_store();
         self.flush_state_for_call_or_ret();
@@ -2466,59 +2483,96 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return None;
         }
         let m0 = ins.mnemonic();
-        if !matches!(m0, Mnemonic::Cmp | Mnemonic::Test) {
+        if !matches!(
+            m0,
+            Mnemonic::Cmp
+                | Mnemonic::Test
+                | Mnemonic::Ucomiss
+                | Mnemonic::Comiss
+                | Mnemonic::Ucomisd
+                | Mnemonic::Comisd
+        ) {
             return None;
         }
         let m1 = next_ins.mnemonic();
         let cc = Self::mnemonic_cc(m1)?;
-        let w = self.op_size(ins, 0);
-        if !matches!(w, 1 | 2 | 4 | 8) {
-            return None;
-        }
 
-        let cond = if m0 == Mnemonic::Cmp {
-            let icc = match cc {
-                2 => IntCC::UnsignedLessThan,
-                3 => IntCC::UnsignedGreaterThanOrEqual,
-                4 => IntCC::Equal,
-                5 => IntCC::NotEqual,
-                6 => IntCC::UnsignedLessThanOrEqual,
-                7 => IntCC::UnsignedGreaterThan,
-                12 => IntCC::SignedLessThan,
-                13 => IntCC::SignedGreaterThanOrEqual,
-                14 => IntCC::SignedLessThanOrEqual,
-                15 => IntCC::SignedGreaterThan,
+        let cond = if matches!(
+            m0,
+            Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Ucomisd | Mnemonic::Comisd
+        ) {
+            // Perf #52: Fuse FP compare + Jcc/CMOVcc/SETcc into a single native fcmp.
+            // x86 UCOMISS/COMISS flags: gt=000, lt=001(CF), eq=100(ZF), unord=111(ZF|PF|CF).
+            let fcc = match cc {
+                2 => FloatCC::UnorderedOrLessThan,        // B/C (CF=1)
+                3 => FloatCC::GreaterThanOrEqual,         // AE/NB (CF=0, ordered)
+                4 => FloatCC::UnorderedOrEqual,           // E/Z (ZF=1)
+                5 => FloatCC::LessThanOrGreaterThan,      // NE/NZ (ZF=0, ordered)
+                6 => FloatCC::UnorderedOrLessThanOrEqual, // BE/NA (CF=1 || ZF=1)
+                7 => FloatCC::GreaterThan,                // A/NBE (CF=0 && ZF=0, ordered)
+                10 => FloatCC::Unordered,                 // P/PE (PF=1)
+                11 => FloatCC::Ordered,                   // NP/PO (PF=0)
                 _ => return None,
             };
-            let a = self.read_op(ins, 0, w);
-            let b = self.read_op(ins, 1, w);
-            let (_, at) = self.reduce_to_width(a, w);
-            let (_, bt) = self.reduce_to_width(b, w);
-            self.b.ins().icmp(icc, at, bt)
-        } else {
-            // TEST: OF=0, CF=0, ZF=(r==0), SF=(r<0)
-            let icc = match cc {
-                4 | 6 => IntCC::Equal,
-                5 | 7 => IntCC::NotEqual,
-                8 | 12 => IntCC::SignedLessThan,
-                9 | 13 => IntCC::SignedGreaterThanOrEqual,
-                14 => IntCC::SignedLessThanOrEqual,
-                15 => IntCC::SignedGreaterThan,
-                _ => return None,
-            };
-            let same_reg = ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register
-                && ins.op0_register() == ins.op1_register();
-            let a = self.read_op(ins, 0, w);
-            let (_, at) = self.reduce_to_width(a, w);
-            let r = if same_reg {
-                at
+            let is_f64 = matches!(m0, Mnemonic::Ucomisd | Mnemonic::Comisd);
+            let vty = if is_f64 { types::F64X2 } else { types::F32X4 };
+            let d_idx = xmm_index(ins.op0_register())?;
+            let a = self.read_xmm_lane(d_idx, vty, 0);
+            let b_val = if is_f64 {
+                self.load_scalar_f64(ins, 1)
             } else {
-                let b = self.read_op(ins, 1, w);
-                let (_, bt) = self.reduce_to_width(b, w);
-                self.b.ins().band(at, bt)
+                self.load_scalar_f32(ins, 1)
             };
-            self.b.ins().icmp_imm(icc, r, 0)
+            self.b.ins().fcmp(fcc, a, b_val)
+        } else {
+            let w = self.op_size(ins, 0);
+            if !matches!(w, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            if m0 == Mnemonic::Cmp {
+                let icc = match cc {
+                    2 => IntCC::UnsignedLessThan,
+                    3 => IntCC::UnsignedGreaterThanOrEqual,
+                    4 => IntCC::Equal,
+                    5 => IntCC::NotEqual,
+                    6 => IntCC::UnsignedLessThanOrEqual,
+                    7 => IntCC::UnsignedGreaterThan,
+                    12 => IntCC::SignedLessThan,
+                    13 => IntCC::SignedGreaterThanOrEqual,
+                    14 => IntCC::SignedLessThanOrEqual,
+                    15 => IntCC::SignedGreaterThan,
+                    _ => return None,
+                };
+                let a = self.read_op(ins, 0, w);
+                let b = self.read_op(ins, 1, w);
+                let (_, at) = self.reduce_to_width(a, w);
+                let (_, bt) = self.reduce_to_width(b, w);
+                self.b.ins().icmp(icc, at, bt)
+            } else {
+                // TEST: OF=0, CF=0, ZF=(r==0), SF=(r<0)
+                let icc = match cc {
+                    4 | 6 => IntCC::Equal,
+                    5 | 7 => IntCC::NotEqual,
+                    8 | 12 => IntCC::SignedLessThan,
+                    9 | 13 => IntCC::SignedGreaterThanOrEqual,
+                    14 => IntCC::SignedLessThanOrEqual,
+                    15 => IntCC::SignedGreaterThan,
+                    _ => return None,
+                };
+                let same_reg = ins.op0_kind() == OpKind::Register
+                    && ins.op1_kind() == OpKind::Register
+                    && ins.op0_register() == ins.op1_register();
+                let a = self.read_op(ins, 0, w);
+                let (_, at) = self.reduce_to_width(a, w);
+                let r = if same_reg {
+                    at
+                } else {
+                    let b = self.read_op(ins, 1, w);
+                    let (_, bt) = self.reduce_to_width(b, w);
+                    self.b.ins().band(at, bt)
+                };
+                self.b.ins().icmp_imm(icc, r, 0)
+            }
         };
 
         match m1 {
@@ -3452,6 +3506,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                     if let Some(&tb) = self.blocks.get(&target) {
                         self.b.ins().jump(tb, &[]);
+                    } else if self.allow_direct_tail && (0x14000_0000..0x18000_0000).contains(&target) {
+                        self.emit_tail_direct_linked(target);
                     } else {
                         let tv = self.b.ins().iconst(types::I64, target as i64);
                         self.emit_tail(tv);
@@ -4333,7 +4389,7 @@ pub fn compile_function(
     stop_pc: u64,
     identity_mem: bool,
 ) -> Result<CompiledCode, String> {
-    let isa = if decoded.instructions.len() > 256 {
+    let isa = if decoded.instructions.len() > 1024 {
         host_isa_size()
     } else {
         host_isa()
@@ -4439,6 +4495,18 @@ pub fn compile_function_for_isa_with_tso(
             }
         }
 
+        let allow_direct_tail = identity_mem
+            && decoded.instructions.len() <= 64
+            && !decoded.instructions.iter().any(|(&pc, ins)| {
+                matches!(
+                    ins.flow_control(),
+                    FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                ) && matches!(
+                    ins.op0_kind(),
+                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+                ) && ins.near_branch_target() <= pc
+            });
+
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -4453,6 +4521,7 @@ pub fn compile_function_for_isa_with_tso(
             df,
             blocks,
             identity_mem,
+            allow_direct_tail,
             arm_tso_mode: tso_mode,
             is_sync_func,
             cur_blk_is_spin: false,
