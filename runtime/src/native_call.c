@@ -480,67 +480,9 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
     return 1;
 }
 
-/* Perf #56: Lightweight 250 Hz SIGPROF PC-sampling profiler on render-tid.
- * Signal handler is 100% async-signal-safe (1 atomic add + 1 store into ring).
- * Killswitch: W64_PROF=0 disables sampling completely. */
-#define PROF_RING_SZ 4096u
-static uint64_t g_prof_ring[PROF_RING_SZ];
-static _Atomic uint32_t g_prof_wr __attribute__((aligned(64))) = 0;
-static _Atomic int g_prof_tid = 0;
-static _Atomic int g_prof_started = 0;
-
-#if defined(__ANDROID__) && defined(__aarch64__)
-static void prof_sig_handler(int sig, siginfo_t *si, void *uctx)
-{
-    (void)sig; (void)si;
-    if (!uctx) return;
-    uint64_t pc = (uint64_t)((const ucontext_t *)uctx)->uc_mcontext.pc;
-    uint32_t idx = atomic_fetch_add_explicit(&g_prof_wr, 1u, memory_order_relaxed);
-    g_prof_ring[idx & (PROF_RING_SZ - 1u)] = pc;
-}
-
-static void *prof_sampler_thread(void *arg)
-{
-    (void)arg;
-    pid_t pid = getpid();
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 4000000L; /* 4 ms = 250 Hz */
-    for (;;) {
-        nanosleep(&ts, NULL);
-        int tid = atomic_load_explicit(&g_prof_tid, memory_order_relaxed);
-        if (tid > 0) {
-            syscall(SYS_tgkill, pid, tid, SIGPROF);
-        }
-    }
-    return NULL;
-}
-#endif
-
-void w64_prof_start_render_tid(int tid)
-{
-    if (tid <= 0) return;
-    const char *e_prof = getenv("W64_PROF");
-    if (e_prof && e_prof[0] == '0') return;
-    atomic_store_explicit(&g_prof_tid, tid, memory_order_release);
-#if defined(__ANDROID__) && defined(__aarch64__)
-    if (atomic_exchange_explicit(&g_prof_started, 1, memory_order_acq_rel) == 0) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = prof_sig_handler;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGPROF, &sa, NULL) == 0) {
-            pthread_t th;
-            if (pthread_create(&th, NULL, prof_sampler_thread, NULL) == 0) {
-                pthread_detach(th);
-            }
-        }
-    }
-#endif
-}
-
-typedef struct { uint64_t key; uint32_t cnt; } prof_bin_t;
+/* Perf #56b: SIGPROF removed (signals cause EINTR on nanosleep/poll/futex,
+ * breaking the 30 FPS frame pacer and stalling Vulkan/load waits). */
+void w64_prof_start_render_tid(int tid) { (void)tid; }
 
 void w64_prof_dump_and_reset(void)
 {
@@ -550,97 +492,6 @@ void w64_prof_dump_and_reset(void)
         w64_log_error("[perf53] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
                       (unsigned long long)sh, (unsigned long long)st, 100.0 * (double)sh / (double)st);
     }
-#if defined(__ANDROID__) && defined(__aarch64__)
-    uint32_t n = atomic_exchange_explicit(&g_prof_wr, 0u, memory_order_relaxed);
-    if (n == 0) return;
-    uint32_t cnt = n > PROF_RING_SZ ? PROF_RING_SZ : n;
-    prof_bin_t jit_bins[256];
-    uint32_t jit_n = 0;
-    prof_bin_t nat_bins[64];
-    uint32_t nat_n = 0;
-    uint32_t jit_total = 0, nat_total = 0;
-    for (uint32_t i = 0; i < cnt; i++) {
-        uint64_t pc = g_prof_ring[i];
-        if (!pc) continue;
-        size_t off = 0;
-        uint64_t gva = w64_jit_lookup_host_pc((size_t)pc, &off);
-        if (gva) {
-            jit_total++;
-            uint64_t rva = (w64_image_base && gva >= w64_image_base && gva < w64_image_base + w64_image_size)
-                           ? (gva - w64_image_base) : gva;
-            uint32_t j;
-            for (j = 0; j < jit_n; j++) {
-                if (jit_bins[j].key == rva) { jit_bins[j].cnt++; break; }
-            }
-            if (j == jit_n && jit_n < 256) {
-                jit_bins[jit_n].key = rva;
-                jit_bins[jit_n].cnt = 1;
-                jit_n++;
-            }
-        } else {
-            nat_total++;
-            Dl_info dli;
-            uint64_t nkey = pc & ~0xfffULL;
-            if (dladdr((const void *)(uintptr_t)pc, &dli)) {
-                if (dli.dli_saddr) nkey = (uint64_t)(uintptr_t)dli.dli_saddr;
-                else if (dli.dli_fbase) nkey = (uint64_t)(uintptr_t)dli.dli_fbase;
-            }
-            uint32_t j;
-            for (j = 0; j < nat_n; j++) {
-                if (nat_bins[j].key == nkey) { nat_bins[j].cnt++; break; }
-            }
-            if (j == nat_n && nat_n < 64) {
-                nat_bins[nat_n].key = nkey;
-                nat_bins[nat_n].cnt = 1;
-                nat_n++;
-            }
-        }
-    }
-    uint32_t tot = jit_total + nat_total;
-    if (tot == 0) return;
-    w64_log_error("[perf56] prof samples=%u jit=%.1f%% native=%.1f%%",
-                  tot, 100.0 * (double)jit_total / (double)tot, 100.0 * (double)nat_total / (double)tot);
-    /* Top 10 guest sekiro.exe RVAs */
-    char jbuf[512];
-    int jpos = snprintf(jbuf, sizeof(jbuf), "[perf56] top-jit:");
-    for (int k = 0; k < 10 && k < (int)jit_n; k++) {
-        uint32_t best = (uint32_t)k;
-        for (uint32_t j = (uint32_t)k + 1; j < jit_n; j++) {
-            if (jit_bins[j].cnt > jit_bins[best].cnt) best = j;
-        }
-        prof_bin_t tmp = jit_bins[k]; jit_bins[k] = jit_bins[best]; jit_bins[best] = tmp;
-        if (jpos < (int)sizeof(jbuf) - 32) {
-            jpos += snprintf(jbuf + jpos, sizeof(jbuf) - (size_t)jpos, " 0x%llx(%.1f%%)",
-                             (unsigned long long)jit_bins[k].key, 100.0 * (double)jit_bins[k].cnt / (double)tot);
-        }
-    }
-    w64_log_error("%s", jbuf);
-    /* Top 5 native host symbols/libs */
-    char nbuf[512];
-    int npos = snprintf(nbuf, sizeof(nbuf), "[perf56] top-nat:");
-    for (int k = 0; k < 5 && k < (int)nat_n; k++) {
-        uint32_t best = (uint32_t)k;
-        for (uint32_t j = (uint32_t)k + 1; j < nat_n; j++) {
-            if (nat_bins[j].cnt > nat_bins[best].cnt) best = j;
-        }
-        prof_bin_t tmp = nat_bins[k]; nat_bins[k] = nat_bins[best]; nat_bins[best] = tmp;
-        Dl_info dli;
-        const char *name = "?";
-        if (dladdr((const void *)(uintptr_t)nat_bins[k].key, &dli)) {
-            if (dli.dli_sname && dli.dli_sname[0]) {
-                name = dli.dli_sname;
-            } else if (dli.dli_fname && dli.dli_fname[0]) {
-                const char *sl = strrchr(dli.dli_fname, '/');
-                name = sl ? sl + 1 : dli.dli_fname;
-            }
-        }
-        if (npos < (int)sizeof(nbuf) - 48) {
-            npos += snprintf(nbuf + npos, sizeof(nbuf) - (size_t)npos, " %.28s(%.1f%%)",
-                             name, 100.0 * (double)nat_bins[k].cnt / (double)tot);
-        }
-    }
-    w64_log_error("%s", nbuf);
-#endif
 }
 
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16] (NK_REG4 / NK_REG8 / NK_CLEAR_DSV),
