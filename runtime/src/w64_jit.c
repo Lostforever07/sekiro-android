@@ -476,7 +476,7 @@ static void sekiro_patch_far_detail(uint64_t base, size_t img_size)
         fprintf(stderr, "[gfx-patch] skip FarDetail rva=0x%x (sig mismatch)\n", rva);
         return;
     }
-    float far_dist = 50.0f;
+    float far_dist = 35.0f;
     const char *e_fd = getenv("W64_FAR_DIST");
     if (e_fd && *e_fd) {
         float v = (float)atof(e_fd);

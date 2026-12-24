@@ -13,6 +13,7 @@
 #include <ctime>
 #include <algorithm>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <sched.h>
@@ -1180,18 +1181,55 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       }
                   }
               }
-              /* Perf #56: 1-time read-only SoloParamRepository probe (0x3d978c0) after gameplay starts. */
+              /* Perf #57: 1-time crash-proof read-only SoloParamRepository + ObjectParam locator. */
               static int spr_logged = 0;
-              if (!spr_logged && ok >= 600 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+              if (!spr_logged && ok >= 1200 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+                  auto page_ok = [](uint64_t a) -> bool {
+                      if (a < 0x10000ULL || a >= 0x0000800000000000ULL) return false;
+                      return msync(reinterpret_cast<void*>(a & ~4095ULL), 4096, MS_ASYNC) == 0;
+                  };
                   uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
                   uint64_t spr1 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978d0ULL);
-                  if (spr0 >= 0x10000ULL && spr0 < 0x0000800000000000ULL && (spr0 & 7ULL) == 0) {
+                  if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
                       spr_logged = 1;
                       const volatile uint64_t* q = reinterpret_cast<const volatile uint64_t*>(spr0);
-                      w64_log_error("[perf56] SoloParamRepo ptr=0x%llx aux=0x%llx hdr=[%llx %llx %llx %llx]",
+                      w64_log_error("[perf57] SoloParamRepo ptr=0x%llx aux=0x%llx hdr=[%llx %llx %llx %llx]",
                                     (unsigned long long)spr0, (unsigned long long)spr1,
                                     (unsigned long long)q[0], (unsigned long long)q[1],
                                     (unsigned long long)q[2], (unsigned long long)q[3]);
+                      /* Scan SoloParamRepo slots for a ParamResCap whose UTF-16 name is "ObjectParam". */
+                      static const uint16_t kObj[11] = {'O','b','j','e','c','t','P','a','r','a','m'};
+                      int found = 0;
+                      for (uint32_t off = 0x60; off < 0x2000 && !found; off += 8) {
+                          if (!page_ok(spr0 + off)) break;
+                          uint64_t cap = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
+                          if ((cap & 7ULL) != 0 || !page_ok(cap) || !page_ok(cap + 0x90)) continue;
+                          /* Check inline wchar_t[11] or heap ptr at cap+0x18 (MSVC std::wstring). */
+                          uint64_t sptr = cap + 0x18;
+                          uint64_t cap_len = *reinterpret_cast<const volatile uint64_t*>(cap + 0x28);
+                          uint64_t cap_res = *reinterpret_cast<const volatile uint64_t*>(cap + 0x30);
+                          if (cap_len < 11 || cap_len > 64) continue;
+                          if (cap_res >= 8) {
+                              sptr = *reinterpret_cast<const volatile uint64_t*>(cap + 0x18);
+                              if ((sptr & 1ULL) != 0 || !page_ok(sptr)) continue;
+                          }
+                          const volatile uint16_t* ws = reinterpret_cast<const volatile uint16_t*>(sptr);
+                          int eq = 1;
+                          for (int k = 0; k < 11; k++) { if (ws[k] != kObj[k]) { eq = 0; break; } }
+                          if (!eq) continue;
+                          found = 1;
+                          uint64_t p_hdr = *reinterpret_cast<const volatile uint64_t*>(cap + 0x68);
+                          uint64_t p_alt = *reinterpret_cast<const volatile uint64_t*>(cap + 0x70);
+                          uint64_t p_dat = (p_hdr && page_ok(p_hdr + 0x40)) ? *reinterpret_cast<const volatile uint64_t*>(p_hdr + 0x68) : 0;
+                          uint32_t rc = 0, doff = 0;
+                          if (p_dat && page_ok(p_dat + 0x40)) {
+                              rc = *reinterpret_cast<const volatile uint16_t*>(p_dat + 0x0a);
+                              doff = *reinterpret_cast<const volatile uint32_t*>(p_dat + 0x30);
+                          }
+                          w64_log_error("[perf57] ObjectParam FOUND spr+0x%x cap=0x%llx hdr=0x%llx alt=0x%llx dat=0x%llx rows=%u doff=0x%x",
+                                        off, (unsigned long long)cap, (unsigned long long)p_hdr,
+                                        (unsigned long long)p_alt, (unsigned long long)p_dat, rc, doff);
+                      }
                   }
               }
           }

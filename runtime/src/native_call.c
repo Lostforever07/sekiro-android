@@ -468,10 +468,7 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
             break;
         }
-        case NK_DRAW_IDX:
-        case NK_DRAW:
-            if ((uint32_t)a1 == 0) { sc->hits++; *rax_out = 0; return 1; }
-            break;
+
         default:
             break;
         }
@@ -521,6 +518,12 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         r[4] += 8;
         return 1;
     }
+    if (__builtin_expect(kind == NK_DRAW_IDX || kind == NK_DRAW, 0)) {
+        if (__builtin_expect((uint32_t)r[2] == 0, 0)) { r[0] = 0; r[4] += 8; return 1; }
+        r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+        r[4] += 8;
+        return 1;
+    }
     if (__builtin_expect(kind >= NK_STATE_VS && kind <= NK_STATE_EXEC_CL, 0)) {
         w64_d3d_state_call(&t_nc.sc, kind, r[1], r[2], r[8], r[9], fn, &r[0]);
         r[4] += 8;
@@ -565,6 +568,12 @@ void w64_native_call(CPU *c, uint64_t fn)
 {
     int kind = kind_of(c, fn);
     if (__builtin_expect(kind == NK_REG4, 1)) {
+        c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
+        c->rsp += 8;
+        return;
+    }
+    if (__builtin_expect(kind == NK_DRAW_IDX || kind == NK_DRAW, 0)) {
+        if (__builtin_expect((uint32_t)c->rdx == 0, 0)) { c->rax = 0; c->rsp += 8; return; }
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
         c->rsp += 8;
         return;

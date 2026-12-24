@@ -3266,16 +3266,46 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if nops == 1 {
                     let w = self.op_size(ins, 0);
                     let rhs = self.read_op(ins, 0, w);
-                    self.flush_state_to_cpu();
-                    let fn_addr = self.helper_ptr(HelperId::Mul128);
-                    let sz = self.b.ins().iconst(types::I32, w as i64);
-                    let sgn = self.b.ins().iconst(types::I32, 1);
-                    let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
-                    let ov = self.b.inst_results(call)[0];
-                    self.load_state_from_cpu();
-                    let ov8 = self.b.ins().ireduce(types::I8, ov);
-                    self.b.def_var(self.cf, ov8);
-                    self.b.def_var(self.of, ov8);
+                    if w == 4 {
+                        /* Perf #57: inline 32-bit 1-op IMUL (no register-file flush/helper call). */
+                        let sa = self.sign_extend_from(self.b.use_var(self.regs[0]), 4);
+                        let sb = self.sign_extend_from(rhs, 4);
+                        let p = self.b.ins().imul(sa, sb);
+                        let lo = self.and_imm(p, 0xffff_ffff);
+                        let hi = self.b.ins().ushr_imm(p, 32);
+                        self.b.def_var(self.regs[0], lo);
+                        self.b.def_var(self.regs[2], hi);
+                        if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
+                            let sext_lo = self.sign_extend_from(lo, 4);
+                            let ov = self.b.ins().icmp(IntCC::NotEqual, p, sext_lo);
+                            self.b.def_var(self.cf, ov);
+                            self.b.def_var(self.of, ov);
+                        }
+                    } else if w == 8 {
+                        /* Perf #57: inline 64-bit 1-op IMUL using ARM64 mul + smulh. */
+                        let a = self.b.use_var(self.regs[0]);
+                        let lo = self.b.ins().imul(a, rhs);
+                        let hi = self.b.ins().smulhi(a, rhs);
+                        self.b.def_var(self.regs[0], lo);
+                        self.b.def_var(self.regs[2], hi);
+                        if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
+                            let sign = self.b.ins().sshr_imm(lo, 63);
+                            let ov = self.b.ins().icmp(IntCC::NotEqual, hi, sign);
+                            self.b.def_var(self.cf, ov);
+                            self.b.def_var(self.of, ov);
+                        }
+                    } else {
+                        self.flush_state_to_cpu();
+                        let fn_addr = self.helper_ptr(HelperId::Mul128);
+                        let sz = self.b.ins().iconst(types::I32, w as i64);
+                        let sgn = self.b.ins().iconst(types::I32, 1);
+                        let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
+                        let ov = self.b.inst_results(call)[0];
+                        self.load_state_from_cpu();
+                        let ov8 = self.b.ins().ireduce(types::I8, ov);
+                        self.b.def_var(self.cf, ov8);
+                        self.b.def_var(self.of, ov8);
+                    }
                 } else {
                     let w = self.op_size(ins, 0);
                     let (a, b) = if nops == 2 {
@@ -3293,25 +3323,144 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Mul => {
                 let w = self.op_size(ins, 0);
                 let rhs = self.read_op(ins, 0, w);
-                self.flush_state_to_cpu();
-                let fn_addr = self.helper_ptr(HelperId::Mul128);
-                let sz = self.b.ins().iconst(types::I32, w as i64);
-                let sgn = self.b.ins().iconst(types::I32, 0);
-                let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
-                let ov = self.b.inst_results(call)[0];
-                self.load_state_from_cpu();
-                let ov8 = self.b.ins().ireduce(types::I8, ov);
-                self.b.def_var(self.cf, ov8);
-                self.b.def_var(self.of, ov8);
+                if w == 4 {
+                    /* Perf #57: inline 32-bit MUL (no register-file flush/helper call). */
+                    let a32 = self.and_imm(self.b.use_var(self.regs[0]), 0xffff_ffff);
+                    let b32 = self.and_imm(rhs, 0xffff_ffff);
+                    let p = self.b.ins().imul(a32, b32);
+                    let lo = self.and_imm(p, 0xffff_ffff);
+                    let hi = self.b.ins().ushr_imm(p, 32);
+                    self.b.def_var(self.regs[0], lo);
+                    self.b.def_var(self.regs[2], hi);
+                    if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
+                        let ov = self.b.ins().icmp_imm(IntCC::NotEqual, hi, 0);
+                        self.b.def_var(self.cf, ov);
+                        self.b.def_var(self.of, ov);
+                    }
+                } else if w == 8 {
+                    /* Perf #57: inline 64-bit MUL using ARM64 mul + umulh. */
+                    let a = self.b.use_var(self.regs[0]);
+                    let lo = self.b.ins().imul(a, rhs);
+                    let hi = self.b.ins().umulhi(a, rhs);
+                    self.b.def_var(self.regs[0], lo);
+                    self.b.def_var(self.regs[2], hi);
+                    if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
+                        let ov = self.b.ins().icmp_imm(IntCC::NotEqual, hi, 0);
+                        self.b.def_var(self.cf, ov);
+                        self.b.def_var(self.of, ov);
+                    }
+                } else {
+                    self.flush_state_to_cpu();
+                    let fn_addr = self.helper_ptr(HelperId::Mul128);
+                    let sz = self.b.ins().iconst(types::I32, w as i64);
+                    let sgn = self.b.ins().iconst(types::I32, 0);
+                    let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
+                    let ov = self.b.inst_results(call)[0];
+                    self.load_state_from_cpu();
+                    let ov8 = self.b.ins().ireduce(types::I8, ov);
+                    self.b.def_var(self.cf, ov8);
+                    self.b.def_var(self.of, ov8);
+                }
                 return Ok(false);
             }
             Mnemonic::Div | Mnemonic::Idiv => {
                 let w = self.op_size(ins, 0);
                 let den = self.read_op(ins, 0, w);
+                let is_signed = m == Mnemonic::Idiv;
+                if w == 4 || w == 8 {
+                    /* Perf #57: compact inline fast path for 32/64-bit DIV/IDIV when upper half
+                     * is 0 (unsigned) or sign-ext(RAX) (signed) and divisor is safe; cold fallback
+                     * to HelperId::Idiv handles 128/64 wide dividends, div-by-zero, and INT_MIN/-1. */
+                    let (fast_ok, num_v, den_v) = if w == 4 && !is_signed {
+                        let eax = self.and_imm(self.b.use_var(self.regs[0]), 0xffff_ffff);
+                        let edx = self.and_imm(self.b.use_var(self.regs[2]), 0xffff_ffff);
+                        let d32 = self.and_imm(den, 0xffff_ffff);
+                        let hi0 = self.b.ins().icmp_imm(IntCC::Equal, edx, 0);
+                        let dnz = self.b.ins().icmp_imm(IntCC::NotEqual, d32, 0);
+                        (self.b.ins().band(hi0, dnz), eax, d32)
+                    } else if w == 4 {
+                        let eax = self.sign_extend_from(self.b.use_var(self.regs[0]), 4);
+                        let edx = self.sign_extend_from(self.b.use_var(self.regs[2]), 4);
+                        let d32 = self.sign_extend_from(den, 4);
+                        let exp = self.b.ins().sshr_imm(eax, 63);
+                        let hi_ok = self.b.ins().icmp(IntCC::Equal, edx, exp);
+                        let dnz = self.b.ins().icmp_imm(IntCC::NotEqual, d32, 0);
+                        let dnm1 = self.b.ins().icmp_imm(IntCC::NotEqual, d32, -1);
+                        let c1 = self.b.ins().band(hi_ok, dnz);
+                        (self.b.ins().band(c1, dnm1), eax, d32)
+                    } else if !is_signed {
+                        let rax = self.b.use_var(self.regs[0]);
+                        let rdx = self.b.use_var(self.regs[2]);
+                        let hi0 = self.b.ins().icmp_imm(IntCC::Equal, rdx, 0);
+                        let dnz = self.b.ins().icmp_imm(IntCC::NotEqual, den, 0);
+                        (self.b.ins().band(hi0, dnz), rax, den)
+                    } else {
+                        let rax = self.b.use_var(self.regs[0]);
+                        let rdx = self.b.use_var(self.regs[2]);
+                        let exp = self.b.ins().sshr_imm(rax, 63);
+                        let hi_ok = self.b.ins().icmp(IntCC::Equal, rdx, exp);
+                        let dnz = self.b.ins().icmp_imm(IntCC::NotEqual, den, 0);
+                        let dnm1 = self.b.ins().icmp_imm(IntCC::NotEqual, den, -1);
+                        let c1 = self.b.ins().band(hi_ok, dnz);
+                        (self.b.ins().band(c1, dnm1), rax, den)
+                    };
+                    let fast_blk = self.b.create_block();
+                    let slow_blk = self.b.create_block();
+                    self.b.set_cold_block(slow_blk);
+                    let merge_blk = self.b.create_block();
+                    self.b.append_block_param(merge_blk, types::I64);
+                    self.b.append_block_param(merge_blk, types::I64);
+                    self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                    self.b.seal_block(fast_blk);
+                    self.b.seal_block(slow_blk);
+
+                    self.b.switch_to_block(fast_blk);
+                    let q_raw = if is_signed {
+                        self.b.ins().sdiv(num_v, den_v)
+                    } else {
+                        self.b.ins().udiv(num_v, den_v)
+                    };
+                    let prod = self.b.ins().imul(q_raw, den_v);
+                    let r_raw = self.b.ins().isub(num_v, prod);
+                    let (q_out, r_out) = if w == 4 {
+                        (self.and_imm(q_raw, 0xffff_ffff), self.and_imm(r_raw, 0xffff_ffff))
+                    } else {
+                        (q_raw, r_raw)
+                    };
+                    self.b.ins().jump(merge_blk, &[q_out.into(), r_out.into()]);
+
+                    self.b.switch_to_block(slow_blk);
+                    self.flush_state_to_cpu();
+                    let fn_addr = self.helper_ptr(HelperId::Idiv);
+                    let sz = self.b.ins().iconst(types::I32, w as i64);
+                    let sgn = self.b.ins().iconst(types::I32, if is_signed { 1 } else { 0 });
+                    let call = self.b.ins().call_indirect(self.sig_idiv, fn_addr, &[self.cpu, den, sz, sgn]);
+                    let rc = self.b.inst_results(call)[0];
+                    let ok_blk = self.b.create_block();
+                    let err_blk = self.b.create_block();
+                    let is_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
+                    self.b.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
+                    self.b.switch_to_block(err_blk);
+                    self.b.ins().return_(&[rc]);
+                    self.b.seal_block(err_blk);
+                    self.b.switch_to_block(ok_blk);
+                    self.b.seal_block(ok_blk);
+                    self.load_state_from_cpu();
+                    let s_rax = self.b.use_var(self.regs[0]);
+                    let s_rdx = self.b.use_var(self.regs[2]);
+                    self.b.ins().jump(merge_blk, &[s_rax.into(), s_rdx.into()]);
+
+                    self.b.switch_to_block(merge_blk);
+                    self.b.seal_block(merge_blk);
+                    let params = self.b.block_params(merge_blk);
+                    self.b.def_var(self.regs[0], params[0]);
+                    self.b.def_var(self.regs[2], params[1]);
+                    return Ok(false);
+                }
                 self.flush_state_to_cpu();
                 let fn_addr = self.helper_ptr(HelperId::Idiv);
                 let sz = self.b.ins().iconst(types::I32, w as i64);
-                let sgn = self.b.ins().iconst(types::I32, if m == Mnemonic::Idiv { 1 } else { 0 });
+                let sgn = self.b.ins().iconst(types::I32, if is_signed { 1 } else { 0 });
                 let call = self.b.ins().call_indirect(self.sig_idiv, fn_addr, &[self.cpu, den, sz, sgn]);
                 let rc = self.b.inst_results(call)[0];
                 let ok_blk = self.b.create_block();
@@ -4132,12 +4281,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let d_idx = xmm_index(ins.op0_register()).unwrap();
                 let imm = ins.immediate8();
                 let av = self.read_xmm(d_idx, types::I8X16);
-                let bv = self.load_xmm_v128(ins, 1, types::I8X16);
+                let same_src = ins.op_kind(1) == OpKind::Register
+                    && xmm_index(ins.op1_register()) == Some(d_idx);
+                let (bv, hi_base) = if same_src {
+                    (av, 0u8)
+                } else {
+                    (self.load_xmm_v128(ins, 1, types::I8X16), 4u8)
+                };
                 let lanes = [
                     imm & 3,
                     (imm >> 2) & 3,
-                    4 + ((imm >> 4) & 3),
-                    4 + ((imm >> 6) & 3),
+                    hi_base + ((imm >> 4) & 3),
+                    hi_base + ((imm >> 6) & 3),
                 ];
                 let rv = self.shuffle_i32x4(av, bv, lanes);
                 self.write_xmm(d_idx, rv);
