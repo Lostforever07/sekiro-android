@@ -1428,7 +1428,6 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) df: Variable,
     pub(crate) blocks: HashMap<u64, Block>,
     pub(crate) identity_mem: bool,
-    pub(crate) allow_direct_tail: bool,
     pub(crate) arm_tso_mode: u32,
     pub(crate) is_sync_func: bool,
     pub(crate) cur_blk_is_spin: bool,
@@ -1867,12 +1866,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.cur_blk_dirty_store = true;
                     return;
                 }
-                let fn_va = self.blocks.keys().min().copied().unwrap_or(0);
-                let need_align_chk = fn_va >= 0x180000000
-                    || matches!(fn_va, 0x142387f70 | 0x141b646f0 | 0x1414306a0 | 0x14011f510 | 0x141c95750);
-                if size == 1 || _known_aligned || !need_align_chk {
-                    // Perf #52: Bare STLR for sekiro.exe sync/spin stores (mirrors mem_load_ex):
-                    // hardware LSE2 handles unaligned within 16B; android_main.c SIGBUS handler emulates 16B-crossing faults.
+                if size == 1 || _known_aligned {
+                    // Single-instruction STLR for sync/spin functions: byte and aligned RIP globals never SIGBUS.
                     self.b.ins().atomic_store(MachMemFlags::new(), v_ty, addr);
                     return;
                 }
@@ -2203,18 +2198,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let fn_addr = self.helper_ptr(HelperId::TailGuest);
         let call = self.b.ins().call_indirect(self.sig_tail_guest, fn_addr, &[self.cpu, target]);
-        let rc = self.b.inst_results(call)[0];
-        self.b.ins().return_(&[rc]);
-    }
-
-    /// Perf #52: Direct-linked tail call for small non-looping MSVC thunks/wrappers.
-    /// Avoids SE_TAIL_PENDING bounce + FinishNtCallFast + TLS cache lookup while keeping
-    /// the caller on its direct-link fast path.
-    pub(crate) fn emit_tail_direct_linked(&mut self, target_va: u64) {
-        self.flush_blk_tso_store();
-        self.flush_state_to_cpu();
-        let fn_addr = self.direct_target_ptr(target_va);
-        let call = self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
         let rc = self.b.inst_results(call)[0];
         self.b.ins().return_(&[rc]);
     }
@@ -3506,8 +3489,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                     if let Some(&tb) = self.blocks.get(&target) {
                         self.b.ins().jump(tb, &[]);
-                    } else if self.allow_direct_tail && (0x14000_0000..0x18000_0000).contains(&target) {
-                        self.emit_tail_direct_linked(target);
                     } else {
                         let tv = self.b.ins().iconst(types::I64, target as i64);
                         self.emit_tail(tv);
@@ -4389,7 +4370,7 @@ pub fn compile_function(
     stop_pc: u64,
     identity_mem: bool,
 ) -> Result<CompiledCode, String> {
-    let isa = if decoded.instructions.len() > 1024 {
+    let isa = if decoded.instructions.len() > 256 {
         host_isa_size()
     } else {
         host_isa()
@@ -4495,18 +4476,6 @@ pub fn compile_function_for_isa_with_tso(
             }
         }
 
-        let allow_direct_tail = identity_mem
-            && decoded.instructions.len() <= 64
-            && !decoded.instructions.iter().any(|(&pc, ins)| {
-                matches!(
-                    ins.flow_control(),
-                    FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
-                ) && matches!(
-                    ins.op0_kind(),
-                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
-                ) && ins.near_branch_target() <= pc
-            });
-
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -4521,7 +4490,6 @@ pub fn compile_function_for_isa_with_tso(
             df,
             blocks,
             identity_mem,
-            allow_direct_tail,
             arm_tso_mode: tso_mode,
             is_sync_func,
             cur_blk_is_spin: false,

@@ -193,7 +193,10 @@ typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
  * ExecuteCommandList, and every Present so bound objects stay AddRef'd by DXVK
  * for the entire cached lifetime. Zero visual change. */
 static _Atomic(void *) g_d3d11_imm_ctx = NULL;
+static _Atomic uint32_t g_d3d_epoch = 1;
 typedef struct {
+    uint64_t ctx;
+    uint32_t epoch;
     uint32_t valid;
     uint32_t topo;
     uint32_t stencil_ref;
@@ -206,6 +209,16 @@ static __thread d3d_sc_t t_d3d_sc;
 static _Atomic uint64_t g_sc_hits = 0;
 static _Atomic uint64_t g_sc_total = 0;
 
+static inline void w64_sc_flush_stats(d3d_sc_t *sc)
+{
+    if (sc->total) {
+        atomic_fetch_add_explicit(&g_sc_hits, sc->hits, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_sc_total, sc->total, memory_order_relaxed);
+        sc->hits = 0;
+        sc->total = 0;
+    }
+}
+
 void w64_native_set_imm_ctx(void *ctx)
 {
     atomic_store_explicit(&g_d3d11_imm_ctx, ctx, memory_order_release);
@@ -213,26 +226,28 @@ void w64_native_set_imm_ctx(void *ctx)
 
 void w64_native_on_present(void)
 {
+    atomic_fetch_add_explicit(&g_d3d_epoch, 1, memory_order_relaxed);
     t_d3d_sc.valid = 0;
-    if (t_d3d_sc.total) {
-        atomic_fetch_add_explicit(&g_sc_hits, t_d3d_sc.hits, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_sc_total, t_d3d_sc.total, memory_order_relaxed);
-        t_d3d_sc.hits = 0;
-        t_d3d_sc.total = 0;
-    }
+    w64_sc_flush_stats(&t_d3d_sc);
 }
 
+/* Perf #53: Per-thread D3D11 redundant state filter for BOTH immediate and deferred contexts.
+ * Invalidated on context switch, frame epoch (Present), ClearState, ExecuteCommandList, and
+ * FinishCommandList so bound objects stay valid for the entire cached lifetime. */
 static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t fn, uint64_t *rax_out)
 {
-    void *imm = atomic_load_explicit(&g_d3d11_imm_ctx, memory_order_relaxed);
-    if (__builtin_expect(imm != NULL && (void *)(uintptr_t)a0 == imm, 1)) {
+    if (__builtin_expect(a0 != 0, 1)) {
         d3d_sc_t *sc = &t_d3d_sc;
         if (kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL) {
             sc->valid = 0;
+            w64_sc_flush_stats(sc);
             *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
             return 1;
         }
-        if (!sc->valid) {
+        uint32_t ep = atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed);
+        if (!sc->valid || sc->ctx != a0 || sc->epoch != ep) {
+            sc->ctx = a0;
+            sc->epoch = ep;
             sc->vs = sc->ps = sc->il = sc->rs = sc->dss = sc->ib = ~0ull;
             sc->topo = ~0u;
             sc->stencil_ref = ~0u;
@@ -241,6 +256,9 @@ static inline int w64_d3d_state_call(int kind, uint64_t a0, uint64_t a1, uint64_
             sc->valid = 1;
         }
         sc->total++;
+        if (__builtin_expect(sc->total >= 4096, 0)) {
+            w64_sc_flush_stats(sc);
+        }
         switch (kind) {
         case NK_STATE_VS:
             if ((uint32_t)a3 == 0) {
@@ -296,7 +314,7 @@ void w64_prof_dump_and_reset(void)
     uint64_t sh = atomic_exchange_explicit(&g_sc_hits, 0, memory_order_relaxed);
     uint64_t st = atomic_exchange_explicit(&g_sc_total, 0, memory_order_relaxed);
     if (st > 0) {
-        w64_log_error("[perf51] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
+        w64_log_error("[perf53] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
                       (unsigned long long)sh, (unsigned long long)st, 100.0 * (double)sh / (double)st);
     }
 }

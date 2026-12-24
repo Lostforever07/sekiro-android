@@ -573,7 +573,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::DrawIndexedInstancedIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DrawInstancedIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DispatchIndirect), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::FinishCommandList), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::FinishCommandList), NK_STATE_CLEAR },
         { vidx(&ID3D11DeviceContext::ExecuteCommandList), NK_STATE_EXEC_CL },
         { vidx(&ID3D11DeviceContext1::DiscardView), NK_REG4 },
         { vidx(&ID3D11DeviceContext1::DiscardResource), NK_REG4 },
