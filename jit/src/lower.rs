@@ -1515,6 +1515,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cur_live_flags: u32,
     pub(crate) cur_post_call_gprs: u16,
     pub(crate) cur_post_call_xmms: u16,
+    pub(crate) dirty_gprs: u16,
+    pub(crate) dirty_xmms: u16,
     pub(crate) usage: FunctionUsage,
     pub(crate) helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) direct_gvs: HashMap<u32, GlobalValue>,
@@ -1639,14 +1641,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
         let mf = mf_trusted();
-        let written = self.usage.written_gprs;
+        let written = self.usage.written_gprs & self.dirty_gprs;
         for i in 0..16 {
             if (written & (1u16 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
                 self.b.ins().store(mf, v, self.cpu, (i * 8) as i32);
             }
         }
-        let wx = self.usage.written_xmms;
+        let wx = self.usage.written_xmms & self.dirty_xmms;
         if wx != 0 {
             let mfx = mf_xmm();
             for i in 0..16 {
@@ -1750,6 +1752,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
         };
         self.b.def_var(self.regs[idx], new_full);
+        self.dirty_gprs |= 1u16 << idx;
     }
 
     pub(crate) fn effective_addr(&mut self, ins: &Instruction) -> Value {
@@ -2315,6 +2318,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         } else {
             self.load_state_from_cpu_ex(reload_flags);
         }
+        self.dirty_gprs = 0;
+        self.dirty_xmms = 0;
     }
 
     /// Perf #45: AOT direct-linked call for main-image constant targets.
@@ -2324,6 +2329,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let rsp = self.b.use_var(self.regs[4]);
         let new_rsp = self.b.ins().iadd_imm(rsp, -8);
         self.b.def_var(self.regs[4], new_rsp);
+        self.dirty_gprs |= 1u16 << 4;
         let res = self.b.ins().iconst(types::I64, resume_pc as i64);
         self.b.ins().store(mf_trusted(), res, new_rsp, 0);
         self.flush_blk_tso_store();
@@ -2362,6 +2368,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.seal_block(ok_blk);
         let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
         self.load_state_from_cpu_masked(self.cur_post_call_gprs, self.cur_post_call_xmms, reload_flags);
+        self.dirty_gprs = 0;
+        self.dirty_xmms = 0;
     }
 
     pub(crate) fn emit_poll_backedge(&mut self) {
@@ -2723,6 +2731,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         let raw = self.bitcast_v128(val, types::I8X16);
         self.b.def_var(self.xmms[idx], raw);
+        self.dirty_xmms |= 1u16 << idx;
     }
 
     #[inline]
@@ -3034,6 +3043,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rsp = self.b.use_var(self.regs[4]);
                 let nrsp = self.b.ins().iadd_imm(rsp, -(w as i64));
                 self.b.def_var(self.regs[4], nrsp);
+                self.dirty_gprs |= 1u16 << 4;
                 self.mem_store(nrsp, val, w);
                 return Ok(false);
             }
@@ -3043,6 +3053,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let val = self.mem_load(rsp, w);
                 let nrsp = self.b.ins().iadd_imm(rsp, w as i64);
                 self.b.def_var(self.regs[4], nrsp);
+                self.dirty_gprs |= 1u16 << 4;
                 self.write_op(ins, 0, val, w);
                 return Ok(false);
             }
@@ -3052,6 +3063,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rsp = self.b.use_var(self.regs[4]);
                 let nrsp = self.b.ins().iadd_imm(rsp, -8);
                 self.b.def_var(self.regs[4], nrsp);
+                self.dirty_gprs |= 1u16 << 4;
                 self.mem_store(nrsp, fl, 8);
                 return Ok(false);
             }
@@ -3060,6 +3072,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let fl = self.mem_load(rsp, 8);
                 let nrsp = self.b.ins().iadd_imm(rsp, 8);
                 self.b.def_var(self.regs[4], nrsp);
+                self.dirty_gprs |= 1u16 << 4;
                 self.b.ins().store(mf_trusted(), fl, self.cpu, 136);
                 let extract = |b: &mut FunctionBuilder, fl: Value, mask: u64| -> Value {
                     let m = b.ins().band_imm(fl, mask as i64);
@@ -3276,6 +3289,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let hi = self.b.ins().ushr_imm(p, 32);
                         self.b.def_var(self.regs[0], lo);
                         self.b.def_var(self.regs[2], hi);
+                        self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                         if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
                             let sext_lo = self.sign_extend_from(lo, 4);
                             let ov = self.b.ins().icmp(IntCC::NotEqual, p, sext_lo);
@@ -3289,6 +3303,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let hi = self.b.ins().smulhi(a, rhs);
                         self.b.def_var(self.regs[0], lo);
                         self.b.def_var(self.regs[2], hi);
+                        self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                         if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
                             let sign = self.b.ins().sshr_imm(lo, 63);
                             let ov = self.b.ins().icmp(IntCC::NotEqual, hi, sign);
@@ -3334,6 +3349,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let hi = self.b.ins().ushr_imm(p, 32);
                     self.b.def_var(self.regs[0], lo);
                     self.b.def_var(self.regs[2], hi);
+                    self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                     if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
                         let ov = self.b.ins().icmp_imm(IntCC::NotEqual, hi, 0);
                         self.b.def_var(self.cf, ov);
@@ -3346,6 +3362,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let hi = self.b.ins().umulhi(a, rhs);
                     self.b.def_var(self.regs[0], lo);
                     self.b.def_var(self.regs[2], hi);
+                    self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                     if (self.cur_live_flags & (RflagsBits::CF | RflagsBits::OF)) != 0 {
                         let ov = self.b.ins().icmp_imm(IntCC::NotEqual, hi, 0);
                         self.b.def_var(self.cf, ov);
@@ -3462,6 +3479,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let m_rdx = self.b.block_params(merge_blk)[1];
                     self.b.def_var(self.regs[0], m_rax);
                     self.b.def_var(self.regs[2], m_rdx);
+                    self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                     return Ok(false);
                 }
                 self.flush_state_to_cpu();
@@ -3789,6 +3807,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let pop_extra = if ins.op_count() == 1 { ins.immediate16() as i64 } else { 0 };
                 let nrsp = self.b.ins().iadd_imm(rsp, 8 + pop_extra);
                 self.b.def_var(self.regs[4], nrsp);
+                self.dirty_gprs |= 1u16 << 4;
                 self.flush_state_for_call_or_ret();
                 self.b.ins().store(mf_trusted(), ra, self.cpu, 128);
                 let ok = self.b.ins().iconst(types::I32, SE_OK as i64);
@@ -3861,6 +3880,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     };
                     let new_rax = self.b.ins().select(eq, old_rax, fail_rax);
                     self.b.def_var(self.regs[0], new_rax);
+                    self.dirty_gprs |= 1u16 << 0;
                     self.b.def_var(self.zf, eq);
                     if (self.cur_live_flags & !RflagsBits::ZF) != 0 {
                         let diff = self.b.ins().isub(old_rax, old64);
@@ -4461,6 +4481,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let hi = self.b.ins().ushr_imm(s, 32);
                 self.b.def_var(self.regs[0], lo);
                 self.b.def_var(self.regs[2], hi);
+                self.dirty_gprs |= (1u16 << 0) | (1u16 << 2);
                 return Ok(false);
             }
 
@@ -4772,6 +4793,8 @@ pub fn compile_function_for_isa_with_tso(
             cur_live_flags: ALL_ARITH_FLAGS,
             cur_post_call_gprs: usage.used_gprs,
             cur_post_call_xmms: usage.used_xmms,
+            dirty_gprs: 0,
+            dirty_xmms: 0,
             usage,
             helper_gvs: [None; HELPER_COUNT],
             direct_gvs: HashMap::new(),
@@ -4797,6 +4820,15 @@ pub fn compile_function_for_isa_with_tso(
         lower.b.seal_block(entry_blk);
 
         // Emit every decoded basic block in deterministic address order.
+        let entry_is_target = decoded.instructions.values().any(|ins| {
+            matches!(
+                ins.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+            ) && ins.near_branch_target() == decoded.entry
+        }) || decoded.instructions.values().any(|ins| {
+            ins.flow_control() == FlowControl::IndirectBranch
+        });
+
         let mut sorted_starts: Vec<u64> = lower.blocks.keys().copied().collect();
         sorted_starts.sort_unstable();
 
@@ -4805,6 +4837,13 @@ pub fn compile_function_for_isa_with_tso(
             lower.b.switch_to_block(blk);
             lower.cur_blk_is_spin = spin_blocks.contains(&start_pc);
             lower.cur_blk_dirty_store = lower.pending_dirty_blocks.remove(&start_pc);
+            if start_pc == decoded.entry && !entry_is_target {
+                lower.dirty_gprs = 0;
+                lower.dirty_xmms = 0;
+            } else {
+                lower.dirty_gprs = lower.usage.written_gprs;
+                lower.dirty_xmms = lower.usage.written_xmms;
+            }
             if lower.cur_blk_is_spin && lower.cur_blk_dirty_store {
                 lower.flush_blk_tso_store();
             }

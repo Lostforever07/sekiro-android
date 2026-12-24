@@ -38,12 +38,14 @@ int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 
 enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
        NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_CS, NK_STATE_HS, NK_STATE_DSS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
-       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_GSCB, NK_STATE_CSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CSSMP,
-       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_CSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
+       NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_GSCB, NK_STATE_CSCB, NK_STATE_HSCB, NK_STATE_DSCB,
+       NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_GSSMP, NK_STATE_CSSMP, NK_STATE_HSSMP, NK_STATE_DSSMP,
+       NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_GSSRV, NK_STATE_CSSRV, NK_STATE_HSSRV, NK_STATE_DSSRV,
+       NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
        NK_DRAW_IDX, NK_DRAW,
        NK_STATE_CLEAR, NK_STATE_EXEC_CL,
        NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_GSCB1, NK_STATE_CSCB1, NK_STATE_OMRT_UAV, NK_STATE_CSUAV, NK_DRAW_IDXI, NK_DRAW_INST, NK_STATE_VB,
-       NK_UNMAP, NK_CLEAR_RTV, NK_COPY_RES, NK_DISPATCH,
+       NK_UNMAP, NK_CLEAR_RTV, NK_COPY_RES, NK_DISPATCH, NK_BEGIN, NK_END, NK_FLUSH, NK_DISCARD, NK_SETPRED,
        NK_MAP, NK_UPD_SUB, NK_UPD_SUB1, NK_GET_DATA,
        NK_COUNT_MAX };
 
@@ -182,12 +184,20 @@ typedef struct {
     uint32_t gs_cb_off[14], gs_cb_cnt[14];
     uint64_t cs_cb[14];
     uint32_t cs_cb_off[14], cs_cb_cnt[14];
+    uint64_t hs_cb[14];
+    uint64_t ds_cb[14];
     uint64_t vs_smp[16];
     uint64_t ps_smp[16];
+    uint64_t gs_smp[16];
     uint64_t cs_smp[16];
+    uint64_t hs_smp[16];
+    uint64_t ds_smp[16];
     uint64_t ps_srv[32];
     uint64_t vs_srv[16];
+    uint64_t gs_srv[16];
     uint64_t cs_srv[16];
+    uint64_t hs_srv[16];
+    uint64_t ds_srv[16];
     uint64_t vb[16];
     uint32_t vb_stride[16];
     uint32_t vb_off[16];
@@ -315,12 +325,20 @@ static inline void w64_sc_reset(d3d_sc_t *sc, uint64_t ctx, uint32_t ep)
     memset(sc->cs_cb, 0xff, sizeof(sc->cs_cb));
     memset(sc->cs_cb_off, 0xff, sizeof(sc->cs_cb_off));
     memset(sc->cs_cb_cnt, 0xff, sizeof(sc->cs_cb_cnt));
+    memset(sc->hs_cb, 0xff, sizeof(sc->hs_cb));
+    memset(sc->ds_cb, 0xff, sizeof(sc->ds_cb));
     memset(sc->vs_smp, 0xff, sizeof(sc->vs_smp));
     memset(sc->ps_smp, 0xff, sizeof(sc->ps_smp));
+    memset(sc->gs_smp, 0xff, sizeof(sc->gs_smp));
     memset(sc->cs_smp, 0xff, sizeof(sc->cs_smp));
+    memset(sc->hs_smp, 0xff, sizeof(sc->hs_smp));
+    memset(sc->ds_smp, 0xff, sizeof(sc->ds_smp));
     memset(sc->ps_srv, 0xff, sizeof(sc->ps_srv));
     memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
-    memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv));
+    memset(sc->gs_srv, 0xff, sizeof(sc->gs_srv));
+    memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv)); memset(sc->gs_srv, 0xff, sizeof(sc->gs_srv)); memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv)); memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
+    memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv));
+    memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
     memset(sc->vb, 0xff, sizeof(sc->vb));
     memset(sc->vb_stride, 0xff, sizeof(sc->vb_stride));
     memset(sc->vb_off, 0xff, sizeof(sc->vb_off));
@@ -582,6 +600,46 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
                 sc->hits++; *rax_out = 0; return 1;
             }
             break;
+        case NK_STATE_HSCB:
+            if (w64_sc_check_slots(sc->hs_cb, 14, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_DSCB:
+            if (w64_sc_check_slots(sc->ds_cb, 14, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_GSSMP:
+            if (w64_sc_check_slots(sc->gs_smp, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_HSSMP:
+            if (w64_sc_check_slots(sc->hs_smp, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_DSSMP:
+            if (w64_sc_check_slots(sc->ds_smp, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_GSSRV:
+            if (w64_sc_check_slots(sc->gs_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_HSSRV:
+            if (w64_sc_check_slots(sc->hs_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
+        case NK_STATE_DSSRV:
+            if (w64_sc_check_slots(sc->ds_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            break;
         case NK_STATE_VP: {
             uint32_t n = (uint32_t)a1;
             if (n <= 4 && (n == 0 || a2 != 0)) {
@@ -633,7 +691,7 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             /* D3D11 hazard rule: binding RTV/DSV auto-unbinds aliasing SRVs. */
             memset(sc->ps_srv, 0xff, sizeof(sc->ps_srv));
             memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
-            memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv));
+            memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv)); memset(sc->gs_srv, 0xff, sizeof(sc->gs_srv)); memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv)); memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
             break;
         }
 
@@ -698,6 +756,19 @@ static const char *w64_nk_name(int k)
     case NK_CLEAR_RTV: return "ClearRTV";
     case NK_COPY_RES: return "CopyRes";
     case NK_DISPATCH: return "Dispatch";
+    case NK_BEGIN: return "Begin";
+    case NK_END: return "End";
+    case NK_FLUSH: return "Flush";
+    case NK_DISCARD: return "Discard";
+    case NK_SETPRED: return "SetPred";
+    case NK_STATE_HSCB: return "HSCB";
+    case NK_STATE_DSCB: return "DSCB";
+    case NK_STATE_GSSMP: return "GSSMP";
+    case NK_STATE_HSSMP: return "HSSMP";
+    case NK_STATE_DSSMP: return "DSSMP";
+    case NK_STATE_GSSRV: return "GSSRV";
+    case NK_STATE_HSSRV: return "HSSRV";
+    case NK_STATE_DSSRV: return "DSSRV";
     case NK_MAP: return "Map";
     case NK_UPD_SUB: return "UpdSub";
     case NK_UPD_SUB1: return "UpdSub1";
@@ -762,7 +833,7 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             if (!key) return 0; /* first call of this method: classify on full path */
         }
     }
-    if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_DISPATCH), 1)) {
+    if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
         t_nc.sc.miss[kind]++;
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
         r[4] += 8;
@@ -819,11 +890,11 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
                 t_nc.sc.om_cnt = ~0u;
                 memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
                 memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv));
+                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
             } else if (kind == NK_STATE_CSUAV) {
                 memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
                 memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv));
+                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
             }
         }
         t_nc.sc.miss[kind]++;
@@ -848,7 +919,7 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
 void w64_native_call(CPU *c, uint64_t fn)
 {
     int kind = kind_of(c, fn);
-    if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_DISPATCH), 1)) {
+    if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
         t_nc.sc.miss[kind]++;
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
         c->rsp += 8;
@@ -905,11 +976,11 @@ void w64_native_call(CPU *c, uint64_t fn)
                 t_nc.sc.om_cnt = ~0u;
                 memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
                 memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv));
+                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
             } else if (kind == NK_STATE_CSUAV) {
                 memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
                 memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv));
+                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
             }
         }
         t_nc.sc.miss[kind]++;

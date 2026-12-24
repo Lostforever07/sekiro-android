@@ -1001,13 +1001,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             int opt_gfx = (!og_env || atoi(og_env) != 0);
             setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
             setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", 0);
+            const char *ct_env = getenv("W64_DXVK_COMP_THREADS");
+            int comp_thr = (ct_env && atoi(ct_env) > 0) ? atoi(ct_env) : 1;
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
                 "dxgi.maxFrameLatency = 2\n"
-                "dxvk.numCompilerThreads = 2\n"
-                "dxvk.trackPipelineLifetime = True\n");
+                "dxvk.numCompilerThreads = %d\n"
+                "dxvk.trackPipelineLifetime = True\n", comp_thr);
             if (opt_gfx) {
                 fprintf(cf,
                     "d3d11.cachedDynamicResources = a\n"
