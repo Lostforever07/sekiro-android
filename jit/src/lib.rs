@@ -630,6 +630,96 @@ extern "C" fn se_hle_memset(c: *mut SeCpu) -> i32 {
     }
 }
 
+extern "C" {
+    fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32;
+}
+
+// Perf #60: Verified Sekiro 1.06 native ARM64 CRT & Math HLE hooks (zero AOT cache rebuild).
+extern "C" fn se_hle_memcmp(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let s1 = cpu.r[1] as *const u8; // RCX
+        let s2 = cpu.r[2] as *const u8; // RDX
+        let len = cpu.r[8] as usize;    // R8
+        let res = if len == 0 || s1 == s2 {
+            0i32
+        } else {
+            memcmp(s1, s2, len)
+        };
+        cpu.r[0] = (res as i64) as u64;
+        let rsp = cpu.r[4];
+        cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+        cpu.r[4] = rsp.wrapping_add(8);
+        crate::cpu::SE_OK
+    }
+}
+
+#[inline]
+unsafe fn hle_ret_f32(cpu: &mut SeCpu, val: f32) -> i32 {
+    cpu.xmm[0] = [0u8; 16];
+    cpu.xmm[0][0..4].copy_from_slice(&val.to_le_bytes());
+    let rsp = cpu.r[4];
+    cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+    cpu.r[4] = rsp.wrapping_add(8);
+    crate::cpu::SE_OK
+}
+
+#[inline]
+unsafe fn hle_ret_f64(cpu: &mut SeCpu, val: f64) -> i32 {
+    cpu.xmm[0] = [0u8; 16];
+    cpu.xmm[0][0..8].copy_from_slice(&val.to_le_bytes());
+    let rsp = cpu.r[4];
+    cpu.rip = core::ptr::read_unaligned(rsp as *const u64);
+    cpu.r[4] = rsp.wrapping_add(8);
+    crate::cpu::SE_OK
+}
+
+extern "C" fn se_hle_acosf(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let x = f32::from_le_bytes([cpu.xmm[0][0], cpu.xmm[0][1], cpu.xmm[0][2], cpu.xmm[0][3]]);
+        hle_ret_f32(cpu, x.acos())
+    }
+}
+
+extern "C" fn se_hle_fmodf(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let x = f32::from_le_bytes([cpu.xmm[0][0], cpu.xmm[0][1], cpu.xmm[0][2], cpu.xmm[0][3]]);
+        let y = f32::from_le_bytes([cpu.xmm[1][0], cpu.xmm[1][1], cpu.xmm[1][2], cpu.xmm[1][3]]);
+        hle_ret_f32(cpu, x % y)
+    }
+}
+
+extern "C" fn se_hle_acos(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&cpu.xmm[0][0..8]);
+        hle_ret_f64(cpu, f64::from_le_bytes(b).acos())
+    }
+}
+
+extern "C" fn se_hle_asin(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&cpu.xmm[0][0..8]);
+        hle_ret_f64(cpu, f64::from_le_bytes(b).asin())
+    }
+}
+
+extern "C" fn se_hle_fmod(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let cpu = &mut *c;
+        let mut bx = [0u8; 8];
+        let mut by = [0u8; 8];
+        bx.copy_from_slice(&cpu.xmm[0][0..8]);
+        by.copy_from_slice(&cpu.xmm[1][0..8]);
+        hle_ret_f64(cpu, f64::from_le_bytes(bx) % f64::from_le_bytes(by))
+    }
+}
+
 
 // Perf #48: Verified Sekiro GXScene runtime true-OFF switch hook.
 // Captures GXScene* directly from RCX on Sekiro's own get_ssr1 (0x142680) and
@@ -863,6 +953,28 @@ pub unsafe extern "C" fn w64_jit_init(
         {
             eng.nt_table.insert_tagged(image_base + off_memset as u64, se_hle_memset, false);
             eprintln!("[jit] HLE native ARM64 memset installed at 0x{:x}", image_base + off_memset as u64);
+        }
+        let hle_math_on = std::env::var("W64_HLE_MATH").map(|v| v != "0").unwrap_or(true);
+        if hle_math_on {
+            let extra_hle: &[(&str, usize, [u8; 8], crate::cpu::SeNtFn64)] = &[
+                ("memcmp", 0x237ae30, [0x48, 0x2b, 0xd1, 0x49, 0x83, 0xf8, 0x08, 0x72], se_hle_memcmp),
+                ("acosf",  0x238522c, [0x48, 0x83, 0xec, 0x68, 0x83, 0x64, 0x24, 0x70], se_hle_acosf),
+                ("fmodf",  0x2391cf4, [0xf3, 0x0f, 0x11, 0x44, 0x24, 0x08, 0x48, 0x83], se_hle_fmodf),
+                ("acos",   0x23a2940, [0x48, 0x83, 0xec, 0x68, 0x48, 0xb8, 0x00, 0x00], se_hle_acos),
+                ("asin",   0x23a2c00, [0x48, 0x83, 0xec, 0x68, 0x48, 0xb8, 0x00, 0x00], se_hle_asin),
+                ("fmod",   0x23a38c8, [0x48, 0x8b, 0xc4, 0xf2, 0x0f, 0x11, 0x40, 0x08], se_hle_fmod),
+            ];
+            let mut installed = 0usize;
+            for &(name, off, sig, func) in extra_hle {
+                if off + 8 <= image_size && pe_slice[off..off + 8] == sig {
+                    eng.nt_table.insert_tagged(image_base + off as u64, func, false);
+                    installed += 1;
+                    eprintln!("[perf60] HLE native ARM64 {} installed at 0x{:x}", name, image_base + off as u64);
+                }
+            }
+            if installed > 0 {
+                eprintln!("[perf60] installed {}/{} native ARM64 CRT/Math HLE hooks (cache=v23)", installed, extra_hle.len());
+            }
         }
         let off_gx_ssr1 = 0x142680usize;
         if off_gx_ssr1 + 8 <= image_size
