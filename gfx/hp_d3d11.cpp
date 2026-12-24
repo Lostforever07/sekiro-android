@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <dirent.h>
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <sched.h>
@@ -58,12 +59,15 @@ void w64_prof_dump_and_reset(void);
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
-       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_CS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
+       NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_CS, NK_STATE_HS, NK_STATE_DSS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
        NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_GSCB, NK_STATE_CSCB, NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_CSSMP,
        NK_STATE_PSSRV, NK_STATE_VSSRV, NK_STATE_CSSRV, NK_STATE_VP, NK_STATE_SCISSOR, NK_STATE_OMRT,
        NK_DRAW_IDX, NK_DRAW,
        NK_STATE_CLEAR, NK_STATE_EXEC_CL,
-       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_GSCB1, NK_STATE_CSCB1, NK_STATE_OMRT_UAV, NK_STATE_CSUAV, NK_DRAW_IDXI, NK_DRAW_INST, NK_STATE_VB };
+       NK_STATE_VSCB1, NK_STATE_PSCB1, NK_STATE_GSCB1, NK_STATE_CSCB1, NK_STATE_OMRT_UAV, NK_STATE_CSUAV, NK_DRAW_IDXI, NK_DRAW_INST, NK_STATE_VB,
+       NK_UNMAP, NK_CLEAR_RTV, NK_COPY_RES, NK_DISPATCH,
+       NK_MAP, NK_UPD_SUB, NK_UPD_SUB1, NK_GET_DATA,
+       NK_COUNT_MAX };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -544,7 +548,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::VSSetShader), NK_STATE_VS },
         { vidx(&ID3D11DeviceContext::DrawIndexed), NK_DRAW_IDX },
         { vidx(&ID3D11DeviceContext::Draw), NK_DRAW },
-        { vidx(&ID3D11DeviceContext::Unmap), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::Unmap), NK_UNMAP },
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_STATE_PSCB },
         { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_STATE_IL },
         { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_STATE_IB },
@@ -559,9 +563,9 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::RSSetState), NK_STATE_RS },
         { vidx(&ID3D11DeviceContext::RSSetViewports), NK_STATE_VP },
         { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_STATE_SCISSOR },
-        { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CopyResource), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::Dispatch), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_CLEAR_RTV },
+        { vidx(&ID3D11DeviceContext::CopyResource), NK_COPY_RES },
+        { vidx(&ID3D11DeviceContext::Dispatch), NK_DISPATCH },
         { vidx(&ID3D11DeviceContext::Flush), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CSSetShader), NK_STATE_CS },
         { vidx(&ID3D11DeviceContext::CSSetShaderResources), NK_STATE_CSSRV },
@@ -569,11 +573,11 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::CSSetSamplers), NK_STATE_CSSMP },
         { vidx(&ID3D11DeviceContext::GSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetSamplers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::HSSetShader), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::HSSetShader), NK_STATE_HS },
         { vidx(&ID3D11DeviceContext::HSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::DSSetShader), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::DSSetShader), NK_STATE_DSS },
         { vidx(&ID3D11DeviceContext::DSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DSSetConstantBuffers), NK_REG4 },
@@ -593,12 +597,12 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::SetPredication), NK_REG4 },
         { vidx(&ID3D11DeviceContext::SOSetTargets), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyStructureCount), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::Map), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::Map), NK_MAP },
         { vidx(&ID3D11DeviceContext::IASetVertexBuffers), NK_STATE_VB },
         { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), NK_DRAW_IDXI },
         { vidx(&ID3D11DeviceContext::DrawInstanced), NK_DRAW_INST },
-        { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_REG8 },
-        { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::UpdateSubresource), NK_UPD_SUB },
+        { vidx(&ID3D11DeviceContext1::UpdateSubresource1), NK_UPD_SUB1 },
         { vidx(&ID3D11DeviceContext1::VSSetConstantBuffers1), NK_STATE_VSCB1 },
         { vidx(&ID3D11DeviceContext1::PSSetConstantBuffers1), NK_STATE_PSCB1 },
         { vidx(&ID3D11DeviceContext1::CSSetConstantBuffers1), NK_STATE_CSCB1 },
@@ -607,7 +611,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext1::DSSetConstantBuffers1), NK_REG8 },
         { vidx(&ID3D11DeviceContext::CSSetUnorderedAccessViews), NK_STATE_CSUAV },
         { vidx(&ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews), NK_STATE_OMRT_UAV },
-        { vidx(&ID3D11DeviceContext::GetData), NK_REG8 },
+        { vidx(&ID3D11DeviceContext::GetData), NK_GET_DATA },
         { vidx(&ID3D11DeviceContext::ResolveSubresource), NK_REG8 },
         { vidx(&ID3D11DeviceContext1::ClearView), NK_REG8 },
     };
@@ -1178,6 +1182,89 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                             ok, n, bad, now > t_win ? 600.0 / ((now - t_win) / 1e9) : 0.0);
               w64_prof_dump_and_reset();
               t_win = now;
+#ifdef __ANDROID__
+              if (ok == 1200 || ok == 1800) {
+                  struct ThrSnap { int tid; char comm[20]; uint64_t ticks; };
+                  static ThrSnap snap0[64];
+                  static int nsnap0 = 0;
+                  auto read_thr = [](ThrSnap* out, int cap) -> int {
+                      int cnt = 0;
+                      DIR* d = opendir("/proc/self/task");
+                      if (!d) return 0;
+                      struct dirent* ent;
+                      while ((ent = readdir(d)) != nullptr && cnt < cap) {
+                          if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                          int tid = atoi(ent->d_name);
+                          char path[64], line[512];
+                          snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+                          FILE* f = fopen(path, "r");
+                          if (!f) continue;
+                          size_t rd = fread(line, 1, sizeof(line) - 1, f);
+                          fclose(f);
+                          if (rd == 0) continue;
+                          line[rd] = 0;
+                          const char* lp = strchr(line, '(');
+                          const char* rp = strrchr(line, ')');
+                          if (!lp || !rp || rp <= lp) continue;
+                          size_t clen = (size_t)(rp - lp - 1);
+                          if (clen >= sizeof(out[cnt].comm)) clen = sizeof(out[cnt].comm) - 1;
+                          memcpy(out[cnt].comm, lp + 1, clen);
+                          out[cnt].comm[clen] = 0;
+                          const char* q = rp + 2;
+                          int fld = 3;
+                          unsigned long long ut = 0, st = 0;
+                          while (*q && fld < 14) {
+                              while (*q && *q != ' ') q++;
+                              while (*q == ' ') q++;
+                              fld++;
+                          }
+                          if (sscanf(q, "%llu %llu", &ut, &st) == 2) {
+                              out[cnt].tid = tid;
+                              out[cnt].ticks = (uint64_t)(ut + st);
+                              cnt++;
+                          }
+                      }
+                      closedir(d);
+                      return cnt;
+                  };
+                  if (ok == 1200) {
+                      nsnap0 = read_thr(snap0, 64);
+                  } else if (ok == 1800 && nsnap0 > 0) {
+                      ThrSnap snap1[64];
+                      int nsnap1 = read_thr(snap1, 64);
+                      struct Delta { int tid; char comm[20]; double ms; };
+                      Delta deltas[64];
+                      int nd = 0;
+                      long hz = sysconf(_SC_CLK_TCK);
+                      if (hz <= 0) hz = 100;
+                      for (int i = 0; i < nsnap1 && nd < 64; i++) {
+                          uint64_t prev = 0;
+                          for (int j = 0; j < nsnap0; j++) {
+                              if (snap0[j].tid == snap1[i].tid) { prev = snap0[j].ticks; break; }
+                          }
+                          if (snap1[i].ticks > prev) {
+                              deltas[nd].tid = snap1[i].tid;
+                              memcpy(deltas[nd].comm, snap1[i].comm, sizeof(deltas[nd].comm));
+                              deltas[nd].ms = ((double)(snap1[i].ticks - prev) * 1000.0 / (double)hz) / 600.0;
+                              nd++;
+                          }
+                      }
+                      for (int i = 0; i < nd && i < 8; i++) {
+                          int best = i;
+                          for (int j = i + 1; j < nd; j++) if (deltas[j].ms > deltas[best].ms) best = j;
+                          if (best != i) { Delta t = deltas[i]; deltas[i] = deltas[best]; deltas[best] = t; }
+                      }
+                      char tbuf[512];
+                      int pos = snprintf(tbuf, sizeof(tbuf), "[perf61] top-threads-cpu/f (600f):");
+                      int lim = nd < 8 ? nd : 8;
+                      for (int i = 0; i < lim && pos < (int)sizeof(tbuf) - 48; i++) {
+                          pos += snprintf(tbuf + pos, sizeof(tbuf) - (size_t)pos, " %d(%s)=%.1fms",
+                                          deltas[i].tid, deltas[i].comm, deltas[i].ms);
+                      }
+                      w64_log_error("%s", tbuf);
+                  }
+              }
+#endif
           }
           /* Perf #48: When SHADOWS is turned OFF (W64_GFX_SHADOW_LOW=1), disable Sekiro's
            * global Sun+Above shadow pass in RAM (GXRenderingSystem 0x3f3b490 -> +0x12620 -> +0x30 = 0).
@@ -1442,6 +1529,45 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       w64_log_error("[perf60] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d seen=%d samples=[%s,%s,%s] ptrs=%d",
                                     got_obj, got_lb, got_lbdd, far_detail_off, got_dec, param_seen,
                                     sample_types[0], sample_types[1], sample_types[2], valid_ptrs);
+                      if (param_seen == 0) {
+                          for (int si = 0; si < 2; si++) {
+                              uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + spr_rvas[si]);
+                              char dbuf[384];
+                              int pos = snprintf(dbuf, sizeof(dbuf), "[perf61] spr[%d] rva=0x%llx val=0x%llx:",
+                                                 si, (unsigned long long)spr_rvas[si], (unsigned long long)spr0);
+                              if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
+                                  int shown = 0;
+                                  uint64_t kids[3] = {0, 0, 0};
+                                  int nkids = 0;
+                                  for (uint32_t off = 0; off < 0x200 && shown < 8; off += 8) {
+                                      if (!page_ok(spr0 + off)) break;
+                                      uint64_t v = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
+                                      if (v) {
+                                          pos += snprintf(dbuf + pos, sizeof(dbuf) - (size_t)pos, " +%#x=%#llx",
+                                                          off, (unsigned long long)v);
+                                          shown++;
+                                          if (off >= 0x40 && nkids < 3 && (v & 7ULL) == 0 && page_ok(v)) kids[nkids++] = v;
+                                      }
+                                  }
+                                  w64_log_error("%s", dbuf);
+                                  for (int ki = 0; ki < nkids; ki++) {
+                                      uint64_t kp = kids[ki];
+                                      char kbuf[384];
+                                      int kpos = snprintf(kbuf, sizeof(kbuf), "[perf61] spr[%d] kid[%d]=0x%llx:",
+                                                          si, ki, (unsigned long long)kp);
+                                      for (uint32_t ko = 0; ko < 0x90 && kpos < (int)sizeof(kbuf) - 24; ko += 8) {
+                                          if (!page_ok(kp + ko)) break;
+                                          uint64_t kv = *reinterpret_cast<const volatile uint64_t*>(kp + ko);
+                                          if (kv) kpos += snprintf(kbuf + kpos, sizeof(kbuf) - (size_t)kpos, " +%#x=%#llx",
+                                                                   ko, (unsigned long long)kv);
+                                      }
+                                      w64_log_error("%s", kbuf);
+                                  }
+                              } else {
+                                  w64_log_error("%s (unmapped)", dbuf);
+                              }
+                          }
+                      }
                   }
               }
           }
