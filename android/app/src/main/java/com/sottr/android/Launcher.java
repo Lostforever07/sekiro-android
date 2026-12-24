@@ -73,6 +73,7 @@ public class Launcher extends Activity {
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
     static final String PREF_CLOTH_OFF = "cloth_physics_off"; // "0" on | "1" off
+    static final String PREF_LIGHT_BREAKABLES = "light_breakables"; // "1" light | "0" original
     static final String PREF_LOW_TEX = "low_tex_cap"; // "0" native | "256" | "128" | "64"
     static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
     static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
@@ -1960,6 +1961,19 @@ public class Launcher extends Activity {
                 getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CLOTH_OFF, "1"),
                 val -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_CLOTH_OFF, val).apply();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(spdCard, "Breakable physics & VFX",
+            () -> "1".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LIGHT_BREAKABLES, "1"))
+                ? "Light (Fastest)" : "Original (Default)",
+            "Freezes/fades broken wood fast, halves SFX particles, and thins decals for higher CPU FPS.",
+            () -> showRadioDialog("Breakable physics & VFX",
+                new String[]{"Light (Fastest - recommended)", "Original (Default)"},
+                new String[]{"1", "0"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LIGHT_BREAKABLES, "1"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_LIGHT_BREAKABLES, val).apply();
                     refreshUiRows();
                 }));
 

@@ -1034,7 +1034,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     }
                     if (max_f > min_f && min_f > 0) {
                         const char* e_pin = getenv("W64_PIN_PRIME");
-                        int pin_prime = (!e_pin || e_pin[0] != '0') ? 1 : 0;
+                        /* Perf #58: default allows top-cluster big cores (>=75% max_f) so render-tid
+                         * is not trapped on one thermally-throttled prime core; W64_PIN_PRIME=1 locks prime. */
+                        int pin_prime = (e_pin && e_pin[0] == '1') ? 1 : 0;
                         int prime_cnt = 0;
                         for (long c = 0; c < ncpu; c++) {
                             if (freqs[c] == max_f) prime_cnt++;
@@ -1049,10 +1051,19 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                 }
                             }
                         } else {
+                            long thresh = (max_f * 75L) / 100L;
                             for (long c = 0; c < ncpu; c++) {
-                                if (freqs[c] > min_f) {
+                                if (freqs[c] > min_f && freqs[c] >= thresh) {
                                     CPU_SET((int)c, &set);
                                     big_mask |= (1UL << c);
+                                }
+                            }
+                            if (!big_mask) {
+                                for (long c = 0; c < ncpu; c++) {
+                                    if (freqs[c] > min_f) {
+                                        CPU_SET((int)c, &set);
+                                        big_mask |= (1UL << c);
+                                    }
                                 }
                             }
                         }
@@ -1079,6 +1090,41 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                     }
                     if (adpf_set_threads(adpf_sess, all, cnt) == 0) {
                         w64_log_error("[perf] adpf setThreads count=%u (render=%d)", cnt, render_tid);
+                    }
+                    /* Perf #58: keep active guest worker threads off tiny efficiency cores. */
+                    const char* e_wa = getenv("W64_WORKER_AFFINITY");
+                    if (!e_wa || e_wa[0] != '0') {
+                        long ncpu_w = sysconf(_SC_NPROCESSORS_CONF);
+                        if (ncpu_w > 2 && ncpu_w <= 64) {
+                            long wf[64] = {0}, wmin = 0, wmax = 0;
+                            for (long c = 0; c < ncpu_w; c++) {
+                                char fp[96];
+                                snprintf(fp, sizeof(fp), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+                                FILE* f = fopen(fp, "r");
+                                if (f) {
+                                    if (fscanf(f, "%ld", &wf[c]) == 1 && wf[c] > 0) {
+                                        if (!wmin || wf[c] < wmin) wmin = wf[c];
+                                        if (wf[c] > wmax) wmax = wf[c];
+                                    }
+                                    fclose(f);
+                                }
+                            }
+                            if (wmax > wmin && wmin > 0) {
+                                cpu_set_t wset;
+                                CPU_ZERO(&wset);
+                                int wcnt = 0;
+                                for (long c = 0; c < ncpu_w; c++) {
+                                    if (wf[c] > wmin) { CPU_SET((int)c, &wset); wcnt++; }
+                                }
+                                if (wcnt >= 2) {
+                                    for (uint32_t i = 0; i < wn; i++) {
+                                        if (wtids[i] > 0 && wtids[i] != render_tid) {
+                                            sched_setaffinity((pid_t)wtids[i], sizeof(wset), &wset);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     last_worker_gen = cur_gen;
                 }
@@ -1181,54 +1227,178 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       }
                   }
               }
-              /* Perf #57: 1-time crash-proof read-only SoloParamRepository + ObjectParam locator. */
-              static int spr_logged = 0;
-              if (!spr_logged && ok >= 1200 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
-                  auto page_ok = [](uint64_t a) -> bool {
-                      if (a < 0x10000ULL || a >= 0x0000800000000000ULL) return false;
-                      return msync(reinterpret_cast<void*>(a & ~4095ULL), 4096, MS_ASYNC) == 0;
-                  };
-                  uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
-                  uint64_t spr1 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978d0ULL);
-                  if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
-                      spr_logged = 1;
-                      const volatile uint64_t* q = reinterpret_cast<const volatile uint64_t*>(spr0);
-                      w64_log_error("[perf57] SoloParamRepo ptr=0x%llx aux=0x%llx hdr=[%llx %llx %llx %llx]",
-                                    (unsigned long long)spr0, (unsigned long long)spr1,
-                                    (unsigned long long)q[0], (unsigned long long)q[1],
-                                    (unsigned long long)q[2], (unsigned long long)q[3]);
-                      /* Scan SoloParamRepo slots for a ParamResCap whose UTF-16 name is "ObjectParam". */
-                      static const uint16_t kObj[11] = {'O','b','j','e','c','t','P','a','r','a','m'};
-                      int found = 0;
-                      for (uint32_t off = 0x60; off < 0x2000 && !found; off += 8) {
-                          if (!page_ok(spr0 + off)) break;
-                          uint64_t cap = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
-                          if ((cap & 7ULL) != 0 || !page_ok(cap) || !page_ok(cap + 0x90)) continue;
-                          /* Check inline wchar_t[11] or heap ptr at cap+0x18 (MSVC std::wstring). */
-                          uint64_t sptr = cap + 0x18;
-                          uint64_t cap_len = *reinterpret_cast<const volatile uint64_t*>(cap + 0x28);
-                          uint64_t cap_res = *reinterpret_cast<const volatile uint64_t*>(cap + 0x30);
-                          if (cap_len < 11 || cap_len > 64) continue;
-                          if (cap_res >= 8) {
-                              sptr = *reinterpret_cast<const volatile uint64_t*>(cap + 0x18);
-                              if ((sptr & 1ULL) != 0 || !page_ok(sptr)) continue;
+              /* Perf #58: 1-time crash-proof SoloParamRepository patcher for:
+               *   - ObjectParam (0x118B): fast breakStopTime + fragment fade + no debris impulse/collide (hp > 0 only)
+               *   - LoadBalancerParam (0x50B): activate sfxParticleHalf + VFX/SFX omits immediately
+               *   - LoadBalancerDrawDistScaleParam (0x80B): gentle dynamic draw-dist scaling
+               *   - DecalParam (0xC0B): disable POM, cap lifetime/fade, enable overlap thin-out
+               * Controlled by W64_LIGHT_BREAKABLES (default 1; set 0 to disable). */
+              static int spr_done = 0;
+              if (!spr_done && ok >= 1200 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+                  const char* e_lb = getenv("W64_LIGHT_BREAKABLES");
+                  int lb_on = (!e_lb || e_lb[0] != '0') ? 1 : 0;
+                  spr_done = 1;
+                  if (lb_on) {
+                      auto page_ok = [](uint64_t a) -> bool {
+                          if (a < 0x10000ULL || a >= 0x0000800000000000ULL) return false;
+                          return msync(reinterpret_cast<void*>(a & ~4095ULL), 4096, MS_ASYNC) == 0;
+                      };
+                      auto match_u16 = [&](uint64_t ptr, const char* ascii) -> bool {
+                          if ((ptr & 1ULL) != 0 || !page_ok(ptr)) return false;
+                          size_t n = std::strlen(ascii);
+                          if (!page_ok(ptr + n * 2)) return false;
+                          const volatile uint16_t* ws = reinterpret_cast<const volatile uint16_t*>(ptr);
+                          for (size_t k = 0; k < n; k++) {
+                              if (ws[k] != (uint16_t)(uint8_t)ascii[k]) return false;
                           }
-                          const volatile uint16_t* ws = reinterpret_cast<const volatile uint16_t*>(sptr);
-                          int eq = 1;
-                          for (int k = 0; k < 11; k++) { if (ws[k] != kObj[k]) { eq = 0; break; } }
-                          if (!eq) continue;
-                          found = 1;
-                          uint64_t p_hdr = *reinterpret_cast<const volatile uint64_t*>(cap + 0x68);
-                          uint64_t p_alt = *reinterpret_cast<const volatile uint64_t*>(cap + 0x70);
-                          uint64_t p_dat = (p_hdr && page_ok(p_hdr + 0x40)) ? *reinterpret_cast<const volatile uint64_t*>(p_hdr + 0x68) : 0;
-                          uint32_t rc = 0, doff = 0;
-                          if (p_dat && page_ok(p_dat + 0x40)) {
-                              rc = *reinterpret_cast<const volatile uint16_t*>(p_dat + 0x0a);
-                              doff = *reinterpret_cast<const volatile uint32_t*>(p_dat + 0x30);
+                          return ws[n] == 0;
+                      };
+                      auto cap_matches_name = [&](uint64_t cap, const char* name) -> bool {
+                          if ((cap & 7ULL) != 0 || !page_ok(cap) || !page_ok(cap + 0xa0)) return false;
+                          /* Check inline UTF-16 or heap UTF-16 pointer anywhere in cap+0x08..0x60. */
+                          for (uint32_t so = 0x08; so <= 0x58; so += 8) {
+                              if (match_u16(cap + so, name)) return true;
+                              uint64_t p = *reinterpret_cast<const volatile uint64_t*>(cap + so);
+                              if (p && match_u16(p, name)) return true;
                           }
-                          w64_log_error("[perf57] ObjectParam FOUND spr+0x%x cap=0x%llx hdr=0x%llx alt=0x%llx dat=0x%llx rows=%u doff=0x%x",
-                                        off, (unsigned long long)cap, (unsigned long long)p_hdr,
-                                        (unsigned long long)p_alt, (unsigned long long)p_dat, rc, doff);
+                          return false;
+                      };
+                      auto find_param_data = [&](uint64_t cap, uint32_t want_stride, const char* want_type,
+                                                 uint64_t* out_dat, uint32_t* out_rows, uint32_t* out_stride) -> bool {
+                          auto check_dat = [&](uint64_t dat) -> bool {
+                              if ((dat & 7ULL) != 0 || !page_ok(dat) || !page_ok(dat + 0x70)) return false;
+                              uint16_t rc = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
+                              if (rc == 0 || rc > 50000) return false;
+                              uint64_t r0 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x48);
+                              if (r0 < 0x40 || r0 > 0x04000000ULL || !page_ok(dat + r0)) return false;
+                              uint32_t st = want_stride;
+                              if (rc >= 2) {
+                                  uint64_t r1 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x60);
+                                  if (r1 <= r0 || (r1 - r0) != want_stride) return false;
+                                  st = (uint32_t)(r1 - r0);
+                              } else {
+                                  /* Single-row param: verify FormatVersion 202 paramType ASCII string. */
+                                  uint64_t pt_off = *reinterpret_cast<const volatile uint64_t*>(dat + 0x0c);
+                                  if (pt_off < 0x40 || pt_off > 0x04000000ULL || !page_ok(dat + pt_off)) return false;
+                                  size_t tn = std::strlen(want_type);
+                                  if (!page_ok(dat + pt_off + tn)) return false;
+                                  const volatile char* ts = reinterpret_cast<const volatile char*>(dat + pt_off);
+                                  for (size_t k = 0; k < tn; k++) {
+                                      if (ts[k] != want_type[k]) return false;
+                                  }
+                              }
+                              if (!page_ok(dat + r0 + (uint64_t)want_stride - 1)) return false;
+                              *out_dat = dat; *out_rows = rc; *out_stride = st;
+                              return true;
+                          };
+                          for (uint32_t ho = 0x40; ho <= 0x98; ho += 8) {
+                              uint64_t p1 = *reinterpret_cast<const volatile uint64_t*>(cap + ho);
+                              if (!p1 || (p1 & 7ULL) != 0 || !page_ok(p1)) continue;
+                              if (check_dat(p1)) return true;
+                              if (page_ok(p1 + 0x88)) {
+                                  for (uint32_t d2 = 0x40; d2 <= 0x80; d2 += 8) {
+                                      uint64_t p2 = *reinterpret_cast<const volatile uint64_t*>(p1 + d2);
+                                      if (p2 && check_dat(p2)) return true;
+                                  }
+                              }
+                          }
+                          return false;
+                      };
+
+                      uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + 0x3d978c0ULL);
+                      if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
+                          int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0;
+                          auto try_cap = [&](uint64_t cap) {
+                              uint64_t dat = 0; uint32_t rows = 0, stride = 0;
+                              if (!got_obj && cap_matches_name(cap, "ObjectParam") &&
+                                  find_param_data(cap, 0x118u, "OBJECT_PARAM_ST", &dat, &rows, &stride)) {
+                                  got_obj = 1;
+                                  uint32_t mod = 0;
+                                  for (uint32_t r = 0; r < rows; r++) {
+                                      uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
+                                      uint64_t row = dat + roff;
+                                      if (!page_ok(row) || !page_ok(row + 0x117)) continue;
+                                      int16_t hp = *reinterpret_cast<const volatile int16_t*>(row + 0x000);
+                                      if (hp <= 0) continue; /* never touch indestructible doors/bridges/ladders */
+                                      volatile uint8_t* f0a = reinterpret_cast<volatile uint8_t*>(row + 0x00a);
+                                      *f0a = (uint8_t)(*f0a & ~(1u << 4)); /* isAddRigidImpulse_ByDamage = 0 */
+                                      *reinterpret_cast<volatile float*>(row + 0x028) = 0.25f; /* breakStopTime */
+                                      *reinterpret_cast<volatile float*>(row + 0x080) = 0.30f; /* FragmentInvisibleWaitTime */
+                                      *reinterpret_cast<volatile float*>(row + 0x084) = 0.25f; /* FragmentInvisibleTime */
+                                      *reinterpret_cast<volatile uint8_t*>(row + 0x0a9) = 0;   /* isUserPhysicForChrCollide = 0 */
+                                      mod++;
+                                  }
+                                  w64_log_error("[perf58] patched ObjectParam rows=%u breakables=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_lb && cap_matches_name(cap, "LoadBalancerParam") &&
+                                         find_param_data(cap, 0x50u, "LOAD_BALANCER_PARAM_ST", &dat, &rows, &stride)) {
+                                  got_lb = 1;
+                                  uint32_t mod = 0;
+                                  for (uint32_t r = 0; r < rows; r++) {
+                                      uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
+                                      uint64_t row = dat + roff;
+                                      if (!page_ok(row) || !page_ok(row + 0x4f)) continue;
+                                      *reinterpret_cast<volatile float*>(row + 0x000) = 58.0f; /* lowerFpsThreshold */
+                                      *reinterpret_cast<volatile float*>(row + 0x004) = 60.0f; /* upperFpsThreshold */
+                                      *reinterpret_cast<volatile uint32_t*>(row + 0x008) = 1u; /* lowerFpsContinousCount */
+                                      *reinterpret_cast<volatile uint32_t*>(row + 0x014) = 1u; /* upAfterChangeSleep */
+                                      for (uint32_t b = 0x18; b <= 0x29; b++) {
+                                          *reinterpret_cast<volatile uint8_t*>(row + b) = 0;
+                                      }
+                                      mod++;
+                                  }
+                                  w64_log_error("[perf58] patched LoadBalancerParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_lbdd && cap_matches_name(cap, "LoadBalancerDrawDistScaleParam") &&
+                                         find_param_data(cap, 0x80u, "LOAD_BALANCER_DRAW_DIST_SCALE_PARAM_ST", &dat, &rows, &stride)) {
+                                  got_lbdd = 1;
+                                  uint32_t mod = 0;
+                                  for (uint32_t r = 0; r < rows; r++) {
+                                      uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
+                                      uint64_t row = dat + roff;
+                                      if (!page_ok(row) || !page_ok(row + 0x7f)) continue;
+                                      for (uint32_t lv = 0; lv <= 20; lv++) {
+                                          *reinterpret_cast<volatile float*>(row + lv * 4) = (lv < 10) ? 0.70f : 0.55f;
+                                      }
+                                      mod++;
+                                  }
+                                  w64_log_error("[perf58] patched LoadBalancerDrawDistScaleParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              } else if (!got_dec && cap_matches_name(cap, "DecalParam") &&
+                                         find_param_data(cap, 0xc0u, "DECAL_PARAM_ST", &dat, &rows, &stride)) {
+                                  got_dec = 1;
+                                  uint32_t mod = 0;
+                                  for (uint32_t r = 0; r < rows; r++) {
+                                      uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
+                                      uint64_t row = dat + roff;
+                                      if (!page_ok(row) || !page_ok(row + 0xbf)) continue;
+                                      volatile uint32_t* fl = reinterpret_cast<volatile uint32_t*>(row + 0x024);
+                                      *fl = (*fl & ~(1u << 17)); /* usePom = 0 */
+                                      *reinterpret_cast<volatile uint8_t*>(row + 0x093) = 1; /* bLifeEnable = 1 */
+                                      volatile float* lt = reinterpret_cast<volatile float*>(row + 0x098);
+                                      if (*lt <= 0.0f || *lt > 3.0f) *lt = 3.0f; /* lifeTimeSec */
+                                      volatile float* fo = reinterpret_cast<volatile float*>(row + 0x09c);
+                                      if (*fo <= 0.0f || *fo > 1.0f) *fo = 1.0f; /* fadeOutTimeSec */
+                                      *reinterpret_cast<volatile uint8_t*>(row + 0x0a2) = 1; /* bDistThinOutEnable = 1 */
+                                      mod++;
+                                  }
+                                  w64_log_error("[perf58] patched DecalParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                              }
+                          };
+
+                          for (uint32_t off = 0x40; off < 0x3000; off += 8) {
+                              if (got_obj && got_lb && got_lbdd && got_dec) break;
+                              if (!page_ok(spr0 + off)) break;
+                              uint64_t p = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
+                              if (!p || (p & 7ULL) != 0 || !page_ok(p)) continue;
+                              try_cap(p);
+                              /* Also check 1-level ParamResCap* inside bucket/holder if p holds a pointer at +0x00/+0x08. */
+                              if (page_ok(p + 0x10)) {
+                                  uint64_t p0 = *reinterpret_cast<const volatile uint64_t*>(p);
+                                  if (p0 && (p0 & 7ULL) == 0 && p0 != p) try_cap(p0);
+                                  uint64_t p8 = *reinterpret_cast<const volatile uint64_t*>(p + 8);
+                                  if (p8 && (p8 & 7ULL) == 0 && p8 != p && p8 != p0) try_cap(p8);
+                              }
+                          }
+                          w64_log_error("[perf58] SoloParamRepo scan done obj=%d lb=%d lbdd=%d dec=%d",
+                                        got_obj, got_lb, got_lbdd, got_dec);
                       }
                   }
               }
