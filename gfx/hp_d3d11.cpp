@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <malloc.h>
 #include <cerrno>
 #endif
 
@@ -1117,6 +1118,20 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                         w64_log_error("[prof] 150f wall=%.1fms thr-cpu=%.1fms proc-cpu=%.1fms (%.2fx cores) rss=%ldMB | dir=%.1fk/f ind=%.1fk/f disp=%.1fk/f l1miss=%.1fk/f",
                                 wall_ms, thr_ms, proc_ms, wall_ms > 0.1 ? proc_ms / wall_ms : 0.0, rss_mb,
                                 prof[0] / 150000.0, prof[1] / 150000.0, prof[2] / 150000.0, prof[3] / 150000.0);
+#ifdef __ANDROID__
+                        static int s_panvk_purge = -1;
+                        if (s_panvk_purge < 0) {
+                            const char* pe = getenv("SOTTR_PANVK");
+                            s_panvk_purge = (pe && pe[0] == '1') ? 1 : 0;
+                        }
+                        if (s_panvk_purge && rss_mb >= 1800) {
+#ifdef M_PURGE_ALL
+                            mallopt(M_PURGE_ALL, 0);
+#elif defined(M_PURGE)
+                            mallopt(M_PURGE, 0);
+#endif
+                        }
+#endif
                     }
                     p_wall0 = pt1; p_thr0 = t_now; p_proc0 = p_now;
                 }

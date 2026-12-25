@@ -968,7 +968,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     if (is_panvk) {
         setenv("SOTTR_PANVK", "1", 1);
-        w64_log_error("[dxvk] PanVK active (%s): GPL=off, DescBuf=off, strict-barriers, safe-vram",
+        /* Cut decoded texture RAM by 4x on PanVK (killswitch: W64_LOW_TEX=0). */
+        setenv("W64_LOW_TEX", "64", 0);
+#ifdef M_DECAY_TIME
+        /* Release freed Mesa shader-compiler heap pages back to Android quickly on PanVK. */
+        mallopt(M_DECAY_TIME, 1);
+#endif
+        w64_log_error("[dxvk] PanVK active (%s): GPL=off, DescBuf=off, strict-barriers, low-tex=64, defrag=on, safe-vram",
                       vk_sum ? vk_sum : "panvk");
     } else if (is_mali) {
         int has_bc = sottrHasVulkanBC();
@@ -1039,9 +1045,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n"
                 "dxvk.trackPipelineLifetime = True\n", max_lat, comp_thr);
-            if (is_mali || is_panvk) {
-                /* Mali and PanVK (TBDR): disable GPL/DescriptorBuffer and relaxed barriers to prevent
-                 * 48s shader-compile stalls, Kraid compiler panics, and OOM spikes during cutscenes. */
+            if (is_panvk) {
+                /* PanVK (TBDR + unified RAM): disable GPL/DescBuf, drop duplicate CPU shadow buffers
+                 * (cachedDynamicResources), and enable memory defrag so cutscene transitions release RAM. */
+                fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n"
+                            "dxvk.enableDescriptorBuffer = False\n"
+                            "dxvk.enableMemoryDefrag = True\n");
+                if (opt_gfx) {
+                    fprintf(cf,
+                        "d3d11.constantBufferRangeCheck = False\n"
+                        "dxgi.syncInterval = 0\n");
+                }
+            } else if (is_mali) {
+                /* System Mali (TBDR): disable GPL/DescriptorBuffer and relaxed barriers. */
                 fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n"
                             "dxvk.enableDescriptorBuffer = False\n");
                 if (opt_gfx) {
@@ -1071,8 +1087,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     fprintf(cf, "d3d11.samplerAnisotropy = 0\n");
             }
             if (is_panvk && low_ram0) {
-                /* PanVK on <=8 GB Mali devices: 1280 MiB cap keeps RSS safely below Android 3.1 GB LMK cliff */
-                fprintf(cf, "dxgi.maxDeviceMemory = 1280\n");
+                /* PanVK on <=8 GB Mali devices: 1024 MiB cap forces aggressive asset eviction below Android 2.8 GB LMK cliff */
+                fprintf(cf, "dxgi.maxDeviceMemory = 1024\n");
             } else if (is_panvk || is_mali_low || low_ram0) {
                 /* PanVK, mid-range Mali (G57/G68/G615), or <=8 GB devices: cap DXGI VRAM at 1536 MiB */
                 fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");

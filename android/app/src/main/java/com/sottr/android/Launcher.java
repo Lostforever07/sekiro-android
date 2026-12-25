@@ -106,9 +106,9 @@ public class Launcher extends Activity {
         return "off".equals(m) || "fsr1".equals(m) ? m : "sgsr1";
     }
     static String upscaleOutMode(SharedPreferences p) {
-        String m = p.getString(PREF_UPSCALE_OUT, "900");
+        String m = p.getString(PREF_UPSCALE_OUT, "720");
         if ("720".equals(m) || "900".equals(m) || "1080".equals(m) || "native".equals(m)) return m;
-        return "900";
+        return "720";
     }
     static int[] upscaleOutSize(String mode, int panelW, int panelH, int minW, int minH) {
         int targetH = panelH;
@@ -1901,8 +1901,8 @@ public class Launcher extends Activity {
                 int[] s1080 = upscaleOutSize("1080", pn[0], pn[1], 640, 360);
                 showRadioDialog("Upscale output",
                     new String[]{
-                        "720p (" + s720[0] + " x " + s720[1] + ", coolest)",
-                        "900p (" + s900[0] + " x " + s900[1] + ", recommended)",
+                        "720p (" + s720[0] + " x " + s720[1] + ", recommended)",
+                        "900p (" + s900[0] + " x " + s900[1] + ", balanced)",
                         "1080p (" + s1080[0] + " x " + s1080[1] + ", sharp)",
                         "Native (" + pn[0] + " x " + pn[1] + ", full panel)"
                     },
