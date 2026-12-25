@@ -950,8 +950,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                   vk_mode, vk_actual, dxvk_ns);
     const char *det_gpu = sottrGetDetectedGpu();
     const char *vk_sum = sottrGetVulkanDriverSummary();
-    int is_panvk = (vk_sum && strcasestr(vk_sum, "panvk"))
-                || (det_gpu && strcasestr(det_gpu, "panvk"));
+    int is_panvk = (vk_sum && (strcasestr(vk_sum, "panvk") || strcasestr(vk_sum, "panfrost") || strcasestr(vk_sum, "fristone")))
+                || (det_gpu && (strcasestr(det_gpu, "panvk") || strcasestr(det_gpu, "panfrost")));
     int is_turnip = (vk_sum && (strcasestr(vk_sum, "turnip") || strcasestr(vk_sum, "freedreno")));
     int is_mali = (det_gpu && (strcasestr(det_gpu, "mali") || strcasestr(det_gpu, "immortalis")))
                || (vk_sum && (strcasestr(vk_sum, "mali") || strcasestr(vk_sum, "immortalis")));
@@ -968,7 +968,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     if (is_panvk) {
         setenv("SOTTR_PANVK", "1", 1);
-        w64_log_error("[dxvk] PanVK active: capping VRAM budget to 1536 MiB");
+        w64_log_error("[dxvk] PanVK active (%s): GPL=off, DescBuf=off, strict-barriers, safe-vram",
+                      vk_sum ? vk_sum : "panvk");
     } else if (is_mali) {
         int has_bc = sottrHasVulkanBC();
         setenv("SOTTR_MALI", "1", 1);
@@ -1023,7 +1024,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             int fg_on = (fg_env && atoi(fg_env) > 0);
             const char *og_env = getenv("W64_OPT_GFX");
             int opt_gfx = (!og_env || atoi(og_env) != 0);
-            if (!is_mali || is_panvk) {
+            if (!is_mali && !is_panvk) {
                 setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
                 setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", 0);
             }
@@ -1038,8 +1039,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n"
                 "dxvk.trackPipelineLifetime = True\n", max_lat, comp_thr);
-            if (is_mali && !is_panvk) {
-                /* Stock ARM Mali Vulkan drivers hang/crash on GPL and glitch on relaxed barriers. */
+            if (is_mali || is_panvk) {
+                /* Mali and PanVK (TBDR): disable GPL/DescriptorBuffer and relaxed barriers to prevent
+                 * 48s shader-compile stalls, Kraid compiler panics, and OOM spikes during cutscenes. */
                 fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n"
                             "dxvk.enableDescriptorBuffer = False\n");
                 if (opt_gfx) {
@@ -1068,8 +1070,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 if (an && *an && strcmp(an, "0") != 0)
                     fprintf(cf, "d3d11.samplerAnisotropy = 0\n");
             }
-            if (is_panvk || is_mali_low || low_ram0) {
-                /* PanVK, mid-range Mali (G57/G68), or <=8 GB devices: cap DXGI VRAM at 1536 MiB */
+            if (is_panvk && low_ram0) {
+                /* PanVK on <=8 GB Mali devices: 1280 MiB cap keeps RSS safely below Android 3.1 GB LMK cliff */
+                fprintf(cf, "dxgi.maxDeviceMemory = 1280\n");
+            } else if (is_panvk || is_mali_low || low_ram0) {
+                /* PanVK, mid-range Mali (G57/G68/G615), or <=8 GB devices: cap DXGI VRAM at 1536 MiB */
                 fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
             } else if (is_mali) {
                 /* High-end Mali (G720/Immortalis) with >8 GB RAM */
