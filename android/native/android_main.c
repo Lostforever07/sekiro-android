@@ -956,9 +956,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int is_mali = (det_gpu && (strcasestr(det_gpu, "mali") || strcasestr(det_gpu, "immortalis")))
                || (vk_sum && (strcasestr(vk_sum, "mali") || strcasestr(vk_sum, "immortalis")));
     int is_mali_low = is_mali && det_gpu && (
-        strcasestr(det_gpu, "g57") || strcasestr(det_gpu, "g52") ||
-        strcasestr(det_gpu, "g68") || strcasestr(det_gpu, "g76") ||
-        strcasestr(det_gpu, "g77") || strcasestr(det_gpu, "g78"));
+        strcasestr(det_gpu, "g51") || strcasestr(det_gpu, "g52") ||
+        strcasestr(det_gpu, "g57") || strcasestr(det_gpu, "g68") ||
+        strcasestr(det_gpu, "g71") || strcasestr(det_gpu, "g72") ||
+        strcasestr(det_gpu, "g76") || strcasestr(det_gpu, "g77") ||
+        strcasestr(det_gpu, "g78") || strcasestr(det_gpu, "g510") ||
+        strcasestr(det_gpu, "g610") || strcasestr(det_gpu, "g615"));
     if (is_turnip) {
         setenv("DXVK_DISABLE_TIMELINE_SEMAPHORES", "1", 0);
         w64_log_error("[dxvk] Turnip active (%s): DXVK_DISABLE_TIMELINE_SEMAPHORES=1 (binsem)", vk_sum);
@@ -969,7 +972,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     } else if (is_mali) {
         int has_bc = sottrHasVulkanBC();
         setenv("SOTTR_MALI", "1", 1);
-        if (has_bc == 0) setenv("W64_MALI_NO_BC", "1", 1);
+        if (has_bc == 0) {
+            setenv("W64_MALI_NO_BC", "1", 1);
+            /* #70: Cap decoded textures to 64px on no-BCn Mali to cut SW decode RAM/CPU (killswitch: W64_LOW_TEX=0). */
+            setenv("W64_LOW_TEX", "64", 0);
+        }
         w64_log_error("[dxvk] Mali GPU active (gpu='%s', bc=%d, low=%d): GPL=off, strict-barriers, safe-vram",
                       det_gpu ? det_gpu : "unknown", has_bc, is_mali_low);
     }
@@ -1033,9 +1040,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxvk.trackPipelineLifetime = True\n", max_lat, comp_thr);
             if (is_mali && !is_panvk) {
                 /* Stock ARM Mali Vulkan drivers hang/crash on GPL and glitch on relaxed barriers. */
-                fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n");
+                fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n"
+                            "dxvk.enableDescriptorBuffer = False\n");
                 if (opt_gfx) {
                     fprintf(cf,
+                        "d3d11.cachedDynamicResources = a\n"
                         "d3d11.constantBufferRangeCheck = False\n"
                         "dxvk.enableMemoryDefrag = False\n"
                         "dxgi.syncInterval = 0\n");

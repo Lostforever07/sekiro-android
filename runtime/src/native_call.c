@@ -252,6 +252,7 @@ static int kind_of(CPU *c, uint64_t fn)
 }
 
 typedef uint64_t (*ncall4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*ncall7_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -452,6 +453,12 @@ static inline void w64_sc_reset(d3d_sc_t *sc, uint64_t ctx, uint32_t ep)
 
 static inline int w64_sc_check_slots(uint64_t *arr, uint32_t cap, uint32_t slot, uint32_t num, const uint64_t *ptrs)
 {
+    if (__builtin_expect(num == 1 && slot < cap, 1)) {
+        uint64_t v = ptrs ? ptrs[0] : 0;
+        if (arr[slot] == v) return 1;
+        arr[slot] = v;
+        return 0;
+    }
     if (num == 0) return 1;
     if (slot >= cap || num > cap - slot) return 0;
     if (!ptrs) {
@@ -962,6 +969,37 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             if (key == fn) { kind = g_kinds[h].kind; t_kcache[ci].fn = fn; t_kcache[ci].kind = kind; break; }
             if (!key) return 0; /* first call of this method: classify on full path */
         }
+    }
+    /* Perf #70a: dedicated hot paths for Sekiro's #1 (PSSRV ~5.9k/f) and #2 (UpdSub ~4.8k/f) D3D11 calls. */
+    if (__builtin_expect(kind == NK_STATE_PSSRV, 0)) {
+        uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
+        if (__builtin_expect(num == 1 && slot < 32 && t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
+                             t_nc.sc.epoch == atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed), 1)) {
+            t_nc.sc.total++;
+            uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+            if (t_nc.sc.ps_srv[slot] == v) {
+                t_nc.sc.hits++;
+                r[0] = 0;
+                r[4] += 8;
+                return 1;
+            }
+            t_nc.sc.ps_srv[slot] = v;
+            t_nc.sc.miss[NK_STATE_PSSRV]++;
+            r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+            r[4] += 8;
+            return 1;
+        }
+        w64_d3d_state_call(&t_nc.sc, NK_STATE_PSSRV, r[1], r[2], r[8], r[9], fn, &r[0]);
+        r[4] += 8;
+        return 1;
+    }
+    if (__builtin_expect(kind == NK_UPD_SUB, 0)) {
+        uint64_t sp = r[4];
+        t_nc.sc.miss[NK_UPD_SUB]++;
+        r[0] = ((ncall7_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
+                                         rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38));
+        r[4] = sp + 8;
+        return 1;
     }
     if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
         t_nc.sc.miss[kind]++;

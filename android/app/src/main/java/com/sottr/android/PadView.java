@@ -1,6 +1,8 @@
 package com.sottr.android;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -34,7 +36,7 @@ public class PadView extends View implements TouchOverlay {
 
     private static final int GAME = 0, ALWAYS = 2;
 
-    static final String PREF_PAD_CUSTOM = "pad_custom"; // id:fx,fy,size;... normalized
+    static final String PREF_PAD_CUSTOM = "pad_custom_v2"; // id:fx,fy,size;... normalized (Sekiro ink HUD)
     static final String PREF_PAD_OPACITY = "pad_opacity"; // 20..100 %
     /* sottr-editor-tabs-v1: editor tabs. For Classic these are
      * editor-only filters over the one Layout A Xbox overlay (the
@@ -48,15 +50,21 @@ public class PadView extends View implements TouchOverlay {
         float customFx = -1, customFy = -1, customSize = 1f, defR;
         final int bits, vk, kind;
         final RectF r = new RectF();
+        Bitmap icon;
         Btn(String id, String glyph, String label, int bits, int kind) {
             this.id = id; this.glyph = glyph; this.label = label; this.bits = bits; this.vk = 0; this.kind = kind;
         }
     }
 
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), stroke = new Paint(Paint.ANTI_ALIAS_FLAG),
-            text = new Paint(Paint.ANTI_ALIAS_FLAG), small = new Paint(Paint.ANTI_ALIAS_FLAG);
+            text = new Paint(Paint.ANTI_ALIAS_FLAG), small = new Paint(Paint.ANTI_ALIAS_FLAG),
+            iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG),
+            pressRing = new Paint(Paint.ANTI_ALIAS_FLAG),
+            editRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF tmpRect = new RectF();
+    private Bitmap stickRingBmp, stickKnobBmp;
     private final Btn[] btns = {
-        // Xbox layout: shoulders, face buttons, dpad, stick clicks, view/menu
+        // Sekiro HUD layout: shoulders, face buttons, dpad, stick clicks, view/menu, + Combat Art (LB|RB)
         new Btn("LT","LT", "", LT, GAME),
         new Btn("LB","LB", "", LB, GAME),
         new Btn("RT","RT", "", RT, GAME),
@@ -73,7 +81,9 @@ public class PadView extends View implements TouchOverlay {
         new Btn("R3","R3", "", RS, GAME),
         new Btn("VIEW","⧉", "VIEW", BACK, GAME),
         new Btn("MENU","☰", "MENU", START, GAME),
+        new Btn("ART","ART", "", LB | RB, GAME),
     };
+    private final boolean[] btnPressed = new boolean[btns.length];
     private final RectF toggle = new RectF();
     private boolean shown, contextMode, editMode;
     private float opacity = 1f;
@@ -86,7 +96,7 @@ public class PadView extends View implements TouchOverlay {
     // Editor group drag: D-pad (btns 8..11) is bound as one cross.
     // The joystick is separate: drag/resize each independently.
     private float dragStartX, dragStartY, snapStickX, snapStickY, snapRStickX, snapRStickY;
-    private final float[] snapX = new float[16], snapY = new float[16];
+    private final float[] snapX = new float[btns.length], snapY = new float[btns.length];
     private boolean dpadNormalized;
     private boolean dragActive; // only drag when touch started on an element
     private boolean pinchActive; // only pinch a drag that started on an element
@@ -249,6 +259,12 @@ public class PadView extends View implements TouchOverlay {
         small.setColor(Color.argb(220, 255, 255, 255));
         small.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         small.setTextAlign(Paint.Align.CENTER);
+        pressRing.setStyle(Paint.Style.STROKE);
+        pressRing.setStrokeWidth(4.5f);
+        editRing.setStyle(Paint.Style.STROKE);
+        editRing.setStrokeWidth(4f);
+        editRing.setColor(Color.argb(255, 232, 178, 84));
+        loadHudIcons(c);
         loadCustom();
         // Sparse: once per PadView (editor open / game launch), never per frame.
         if (Launcher.LOG) android.util.Log.i("SOTTRRecomp", "[input] sottr-editor-tabs-v1 tabs=GAME/AIM/WEAPON/NAV"
@@ -258,6 +274,22 @@ public class PadView extends View implements TouchOverlay {
             if (Launcher.LOG) android.util.Log.i("SOTTRRecomp", "[input] sottr-y-map-fix-v1 touch-y=xinput-only other-mirrors=kept");
         }
         handler.postDelayed(contextPoll, 600);
+    }
+
+    private Bitmap loadAssetBitmap(Context c, String path) {
+        try (java.io.InputStream is = c.getAssets().open(path)) {
+            return BitmapFactory.decodeStream(is);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void loadHudIcons(Context c) {
+        stickRingBmp = loadAssetBitmap(c, "hud/stick_ring.png");
+        stickKnobBmp = loadAssetBitmap(c, "hud/stick_knob.png");
+        for (Btn b : btns) {
+            b.icon = loadAssetBitmap(c, "hud/btn_" + b.id + ".png");
+        }
     }
 
     private void place(int i, float cx, float cy, float r) {
@@ -293,7 +325,7 @@ public class PadView extends View implements TouchOverlay {
      *         left stick (movement + menu arrows), right stick (camera) */
     private boolean buttonInEditTab(int i) {
         switch (editTab) {
-        case EDIT_AIM: return i <= 7 || i == 13;
+        case EDIT_AIM: return i <= 7 || i == 13 || i == 16;
         case EDIT_WEAPON: return isDpad(i);
         case EDIT_NAV: return isDpad(i) || i == 6 || i == 7 || i == 14 || i == 15;
         default: return true; // EDIT_GAME
@@ -321,9 +353,7 @@ public class PadView extends View implements TouchOverlay {
 
     /** What is actually drawn: shoulders are wider-than-tall rectangles. */
     private RectF buttonVisualRect(int i) {
-        RectF r = new RectF(btns[i].r);
-        if (i <= 3) r.inset(-r.width() * 0.14f, r.height() * 0.10f);
-        return r;
+        return new RectF(btns[i].r);
     }
     private RectF selectedBounds() {
         if (selected == -4) return new RectF(rStickCx - rStickR, rStickCy - rStickR, rStickCx + rStickR, rStickCy + rStickR);
@@ -488,43 +518,52 @@ public class PadView extends View implements TouchOverlay {
             }
         }
         float u = Math.min(w, h) / 12f * scale;
-        defStickR = u * 1.75f; stickR = defStickR * stickSize; stickCx = u * 2.45f; stickCy = h - u * 2.65f;
+        // Left stick (bottom-left, matching Sekiro ink HUD)
+        defStickR = u * 1.66f; stickR = defStickR * stickSize;
+        stickCx = w * 0.132f; stickCy = h * 0.774f;
         if (stickFx >= 0) { stickCx = stickFx * w; stickCy = stickFy * h; }
-        rStickR = defStickR * rStickSize; rStickCx = w - u * 2.45f; rStickCy = h - u * 2.65f;
+        rStickR = defStickR * rStickSize; rStickCx = w * 0.642f; rStickCy = h * 0.774f;
         if (rStickFx >= 0) { rStickCx = rStickFx * w; rStickCy = rStickFy * h; }
-        // All four shoulders EXACTLY the same size (RT looked smaller)
-        // and on the same top level: LB first then LT on its side at
-        // top-left, RB then RT top-right (below the HUD pill), per
-        // user layout 2026-12-12.
-        float shR = u * 0.74f;
-        place(1, u * 1.7f, u * 2.35f, shR);                 // LB first (top-left)
-        place(0, u * 3.6f, u * 2.35f, shR);                 // LT on its side
-        place(3, w - u * 3.6f, u * 2.35f, shR);             // RB
-        place(2, w - u * 1.7f, u * 2.35f, shR);             // RT
-        // ABXY diamond right side
-        float fx = w - u * 3.1f, fy = h - u * 6.35f, fr = u * 0.82f, fd = u * 1.55f; // ABXY above right stick (Layout A)
-        place(4, fx, fy - fd, fr);                          // Y
-        place(5, fx - fd, fy, fr);                          // X
-        place(6, fx + fd, fy, fr);                          // B
-        place(7, fx, fy + fd, fr);                          // A
-        // D-pad cross where L3 used to be, a little higher. Default
-        // anchor is fixed (not the joystick centre) so moving or
-        // resizing the joystick never drags the D-pad with it.
-        float dx = u * 2.45f, dy = h - u * 5.95f, dr = u * 0.58f, dd = u * 1.02f;
-        place(8, dx, dy - dd, dr); place(9, dx, dy + dd, dr);
-        place(10, dx - dd, dy, dr); place(11, dx + dd, dy, dr);
-        // Stick clicks on the same bottom level, mirror-symmetric:
-        // L3 left-inner, R3 right-inner, identical size and height.
-        place(12, u * 7.6f, h - u * 1.7f, u * 0.58f);       // L3 (same level as R3)
-        place(13, w - u * 7.6f, h - u * 1.7f, u * 0.58f);  // R3
-        place(14, w / 2f - u * 1.7f, h - u * 1.35f, u * 0.72f); // VIEW
-        place(15, w / 2f + u * 1.7f, h - u * 1.35f, u * 0.72f); // MENU
+        // Top-right combat cluster: LT (Grapple), LB (Deflect), RB (Attack), ART (LB+RB), RT (Prosthetic), MENU
+        place(0,  w * 0.624f, h * 0.241f, u * 0.84f);       // LT (Grapple)
+        place(1,  w * 0.738f, h * 0.219f, u * 1.04f);       // LB (Deflect)
+        place(3,  w * 0.851f, h * 0.271f, u * 1.12f);       // RB (Attack)
+        place(16, w * 0.776f, h * 0.430f, u * 0.93f);       // ART (Combat Art = LB + RB)
+        place(2,  w * 0.919f, h * 0.429f, u * 0.93f);       // RT (Prosthetic)
+        place(15, w * 0.943f, h * 0.127f, u * 0.92f);       // MENU
+        // Bottom-right face cluster: Y, X, B, A + R3 lock-on
+        float fr = u * 0.84f;
+        place(4,  w * 0.862f, h * 0.644f, fr);              // Y (Switch Prosthetic)
+        place(5,  w * 0.795f, h * 0.761f, fr);              // X (Interact)
+        place(6,  w * 0.928f, h * 0.761f, fr);              // B (Dodge / Sprint)
+        place(7,  w * 0.862f, h * 0.880f, fr);              // A (Jump)
+        place(13, w * 0.746f, h * 0.904f, u * 0.75f);       // R3 (Lock-On)
+        // Left-side D-pad cross (USE / DOWN Eavesdrop / LEFT / RIGHT) + L3 Crouch + VIEW
+        float dx = w * 0.334f, dy = h * 0.780f, dr = u * 0.79f, dd = u * 1.24f;
+        place(8,  dx, dy - dd, dr);                         // DU (USE / Healing Gourd)
+        place(9,  dx, dy + dd, dr);                         // DD (DOWN / Eavesdrop)
+        place(10, dx - dd, dy, dr);                         // DL (LEFT)
+        place(11, dx + dd, dy, dr);                         // DR (RIGHT)
+        place(12, w * 0.227f, h * 0.622f, u * 0.75f);       // L3 (Crouch)
+        place(14, w * 0.071f, h * 0.443f, u * 0.75f);       // VIEW
         toggle.set(w / 2f - u * 0.95f, u * 0.25f, w / 2f + u * 0.95f, u * 0.95f);
         text.setTextSize(u * 0.52f);
         small.setTextSize(u * 0.30f);
     }
 
     private void drawStick(Canvas cv, float cx, float cy, float r, float ax, float ay) {
+        if (stickRingBmp != null && stickKnobBmp != null) {
+            iconPaint.setAlpha(alpha(230));
+            tmpRect.set(cx - r, cy - r, cx + r, cy + r);
+            cv.drawBitmap(stickRingBmp, null, tmpRect, iconPaint);
+            float kr = r * 0.46f;
+            float kx = cx + ax * r * 0.46f;
+            float ky = cy - ay * r * 0.46f;
+            iconPaint.setAlpha(alpha(245));
+            tmpRect.set(kx - kr, ky - kr, kx + kr, ky + kr);
+            cv.drawBitmap(stickKnobBmp, null, tmpRect, iconPaint);
+            return;
+        }
         fill.setColor(argb(34, 255, 255, 255));
         cv.drawCircle(cx, cy, r, fill);
         cv.drawCircle(cx, cy, r, stroke);
@@ -551,21 +590,25 @@ public class PadView extends View implements TouchOverlay {
         for (int i = 0; i < btns.length; i++) {
             Btn b = btns[i];
             if (!visible(i)) continue;
-            boolean down = (b.bits != 0 && (held & b.bits) != 0) || (b.vk != 0 && vkDown[b.vk]);
-            fill.setColor(down ? argb(130, 255, 255, 255) : argb(46, 0, 0, 0));
+            boolean down = btnPressed[i] || (b.bits != 0 && (held & b.bits) == b.bits) || (b.vk != 0 && vkDown[b.vk]);
             RectF r = b.r;
-            if (b.bits == LT || b.bits == RT || b.bits == LB || b.bits == RB) {
-                // Shoulders are rectangles, not circles (user 2026-12-12):
-                // wide rect, only slightly rounded corners.
-                float cr = r.height() * 0.12f;
-                RectF rect = new RectF(r);
-                rect.inset(-r.width() * 0.14f, r.height() * 0.10f); // wider than tall
-                cv.drawRoundRect(rect, cr, cr, fill);
-                cv.drawRoundRect(rect, cr, cr, stroke);
-            } else {
-                cv.drawOval(r, fill);
-                cv.drawOval(r, stroke);
+            if (b.icon != null) {
+                tmpRect.set(r);
+                if (down) {
+                    float inset = r.width() * 0.05f;
+                    tmpRect.inset(inset, inset);
+                }
+                iconPaint.setAlpha(down ? 255 : alpha(235));
+                cv.drawBitmap(b.icon, null, tmpRect, iconPaint);
+                if (down) {
+                    pressRing.setColor(Color.argb(235, 236, 188, 92));
+                    cv.drawOval(tmpRect, pressRing);
+                }
+                continue;
             }
+            fill.setColor(down ? argb(130, 255, 255, 255) : argb(46, 0, 0, 0));
+            cv.drawOval(r, fill);
+            cv.drawOval(r, stroke);
             float gs = Math.min(r.width(), r.height()) * 0.44f;
             text.setTextSize(gs);
             float gy = b.label.isEmpty() ? r.centerY() + gs / 3 : r.centerY() + gs * 0.18f;
@@ -583,24 +626,20 @@ public class PadView extends View implements TouchOverlay {
             }
         }
         if (editMode) {
-            Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-            ring.setStyle(Paint.Style.STROKE); ring.setStrokeWidth(4f);
-            ring.setColor(Color.argb(255, 232, 178, 84));
             if (selected == -4) {
-                cv.drawCircle(rStickCx, rStickCy, rStickR + 6, ring);
+                cv.drawCircle(rStickCx, rStickCy, rStickR + 6, editRing);
             } else if (selected < 0) {
-                cv.drawCircle(stickCx, stickCy, stickR + 6, ring);
+                cv.drawCircle(stickCx, stickCy, stickR + 6, editRing);
             } else if (isDpad(selected)) {
-                // D-pad group only: ring the whole cross.
                 RectF g = new RectF(btns[8].r);
                 for (int i = 9; i <= 11; i++) g.union(btns[i].r);
                 g.inset(-6, -6);
-                cv.drawRoundRect(g, g.height() * 0.25f, g.height() * 0.25f, ring);
-            } else if (selected <= 3) {
-                RectF r = new RectF(btns[selected].r);
-                r.inset(-r.width() * 0.14f - 6, r.height() * 0.10f - 6);
-                cv.drawRoundRect(r, r.height() * 0.12f, r.height() * 0.12f, ring);
-            } else cv.drawOval(btns[selected].r, ring);
+                cv.drawRoundRect(g, g.height() * 0.25f, g.height() * 0.25f, editRing);
+            } else {
+                tmpRect.set(btns[selected].r);
+                tmpRect.inset(-4, -4);
+                cv.drawOval(tmpRect, editRing);
+            }
         }
     }
 
@@ -794,10 +833,12 @@ public class PadView extends View implements TouchOverlay {
     };
     private void recompute() {
         held = stickBits;
+        java.util.Arrays.fill(btnPressed, false);
         boolean[] want = new boolean[256];
         for (int i = 0; i < owner.size(); i++) {
             Integer oh = owner.valueAt(i);
-            if (oh == null || oh < 0) continue;
+            if (oh == null || oh < 0 || oh >= btns.length) continue;
+            btnPressed[oh] = true;
             held |= btns[oh].bits;
             if (btns[oh].vk != 0) want[btns[oh].vk] = true;
         }

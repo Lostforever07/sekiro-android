@@ -1,21 +1,35 @@
 package com.sottr.android;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+
+import net.sf.sevenzipjbinding.ExtractOperationResult;
+import net.sf.sevenzipjbinding.IInArchive;
+import net.sf.sevenzipjbinding.SevenZip;
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream;
+import net.sf.sevenzipjbinding.simple.ISimpleInArchive;
+import net.sf.sevenzipjbinding.simple.ISimpleInArchiveItem;
 
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -25,9 +39,9 @@ import java.util.zip.ZipInputStream;
 
 /**
  * Manages Sekiro loose-file mods (Mod Engine compatible) stored in
- * external filesDir/mods/<mod_id>/. Supports importing Nexus Mods .zip archives
- * with automatic Sekiro asset-root detection, manual folder drop-in, enable/disable
- * toggles, and priority ordering.
+ * external filesDir/mods/<mod_id>/. Supports importing .zip, .rar (RAR4/RAR5),
+ * .7z, .tar/.gz/.xz archives, multi-skin variant selection, and direct folder
+ * import via Android SAF with automatic Sekiro asset-path placement.
  */
 final class ModManager {
     private static final String PREF_ORDER = "mod_order_v1";
@@ -35,7 +49,7 @@ final class ModManager {
     private static final String META_FILE = "mod_info.json";
 
     private static final Set<String> SEKIRO_ROOT_DIRS = new HashSet<>(Arrays.asList(
-            "action", "chr", "event", "facegen", "font", "map", "menu", "movie",
+            "action", "asset", "chr", "event", "facegen", "font", "map", "menu", "movie",
             "msg", "mtd", "obj", "other", "param", "parts", "script", "sfx",
             "shader", "sound"
     ));
@@ -53,6 +67,36 @@ final class ModManager {
             this.dirPath = dirPath;
             this.fileCount = fileCount;
             this.enabled = enabled;
+        }
+    }
+
+    static final class VariantOption {
+        final String label;
+        final String prefix;
+        final int fileCount;
+
+        VariantOption(String label, String prefix, int fileCount) {
+            this.label = label;
+            this.prefix = prefix;
+            this.fileCount = fileCount;
+        }
+    }
+
+    static final class ArchiveInspection {
+        final String displayName;
+        final File tempFile;
+        final boolean isStandardZip;
+        final List<VariantOption> variants;
+
+        ArchiveInspection(String displayName, File tempFile, boolean isStandardZip, List<VariantOption> variants) {
+            this.displayName = displayName;
+            this.tempFile = tempFile;
+            this.isStandardZip = isStandardZip;
+            this.variants = variants;
+        }
+
+        void cleanup() {
+            if (tempFile != null && tempFile.exists()) tempFile.delete();
         }
     }
 
@@ -92,7 +136,7 @@ final class ModManager {
     private static String readModName(File dir) {
         File meta = new File(dir, META_FILE);
         if (meta.isFile()) {
-            try (InputStream is = new java.io.FileInputStream(meta)) {
+            try (InputStream is = new FileInputStream(meta)) {
                 byte[] b = new byte[(int) Math.min(meta.length(), 16384)];
                 int n = is.read(b);
                 if (n > 0) {
@@ -204,6 +248,15 @@ final class ModManager {
         return active + " active / " + all.size();
     }
 
+    static String homeBadgeText(Context ctx, SharedPreferences p) {
+        List<ModEntry> all = list(ctx, p);
+        int active = 0;
+        for (ModEntry m : all) if (m.enabled) active++;
+        if (all.isEmpty()) return null;
+        if (active == 0) return all.size() + " off";
+        return active + " active";
+    }
+
     static String diagSummary(Context ctx, SharedPreferences p) {
         List<ModEntry> all = list(ctx, p);
         StringBuilder sb = new StringBuilder();
@@ -218,84 +271,77 @@ final class ModManager {
     }
 
     /**
-     * Imports a Nexus Mods .zip archive into files/mods/<id>/, automatically
-     * locating the Sekiro asset root (parts/, chr/, param/, msg/, etc.) so
-     * extra wrapper folders inside the archive are stripped cleanly.
+     * Copies the selected archive URI to app cache and inspects its entries
+     * (.zip, .rar RAR4/RAR5, .7z, .tar/.gz/.xz) to detect single-mod or multi-skin variants.
      */
-    static ModEntry importZip(Context ctx, SharedPreferences p, Uri uri) throws Exception {
+    static ArchiveInspection inspectArchive(Context ctx, Uri uri) throws Exception {
         String displayName = queryDisplayName(ctx, uri);
-        String cleanName = displayName != null ? displayName : ("Mod_" + (System.currentTimeMillis() % 100000));
-        if (cleanName.toLowerCase(Locale.ROOT).endsWith(".zip")) {
-            cleanName = cleanName.substring(0, cleanName.length() - 4);
-        }
-        cleanName = cleanName.trim();
+        String cleanName = stripArchiveExt(displayName != null ? displayName : ("Mod_" + (System.currentTimeMillis() % 100000)));
         if (cleanName.isEmpty()) cleanName = "SekiroMod";
 
-        // Pass 1: inspect zip entries to find the Sekiro root prefix (if wrapped)
-        List<String> paths = new ArrayList<>();
-        try (InputStream is = ctx.getContentResolver().openInputStream(uri)) {
-            if (is == null) throw new IllegalArgumentException("Could not open selected file");
-            ZipInputStream zis = new ZipInputStream(is);
-            ZipEntry ze;
-            while ((ze = zis.getNextEntry()) != null) {
-                if (!ze.isDirectory()) {
-                    String n = ze.getName().replace('\\', '/');
-                    while (n.startsWith("/")) n = n.substring(1);
-                    if (!n.isEmpty() && !n.contains("__MACOSX/")) paths.add(n);
-                }
-                zis.closeEntry();
+        File tmp = File.createTempFile("mod_import_", ".arc", ctx.getCacheDir());
+        try {
+            try (InputStream is = ctx.getContentResolver().openInputStream(uri);
+                 FileOutputStream fos = new FileOutputStream(tmp)) {
+                if (is == null) throw new IllegalArgumentException("Could not open selected file");
+                byte[] buf = new byte[65536];
+                int r;
+                while ((r = is.read(buf)) > 0) fos.write(buf, 0, r);
             }
+
+            List<String> paths = null;
+            boolean stdZip = false;
+            boolean looksZip = displayName != null && displayName.toLowerCase(Locale.ROOT).endsWith(".zip");
+            if (looksZip) {
+                try {
+                    paths = listZipPaths(tmp);
+                    stdZip = true;
+                } catch (Exception ignored) {
+                    paths = null;
+                }
+            }
+            if (paths == null) {
+                paths = listSevenZipPaths(tmp);
+                stdZip = false;
+            }
+            if (paths.isEmpty()) throw new IllegalArgumentException("Archive is empty");
+
+            List<VariantOption> variants = detectVariants(paths);
+            return new ArchiveInspection(cleanName, tmp, stdZip, variants);
+        } catch (Exception e) {
+            if (tmp.exists()) tmp.delete();
+            throw e;
         }
-        if (paths.isEmpty()) throw new IllegalArgumentException("ZIP archive is empty");
+    }
 
-        String stripPrefix = detectStripPrefix(paths);
-
-        String baseId = cleanName.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (baseId.isEmpty()) baseId = "mod";
-        File root = modsRoot(ctx);
-        String id = baseId;
-        File dstDir = new File(root, id);
-        int suffix = 2;
-        while (dstDir.exists()) {
-            id = baseId + "_" + suffix++;
-            dstDir = new File(root, id);
+    /**
+     * Extracts an inspected archive into files/mods/<id>/ using the selected
+     * stripPrefix (or auto-detected prefix if stripPrefix is null).
+     */
+    static ModEntry importInspectedArchive(Context ctx, SharedPreferences p,
+                                           ArchiveInspection insp,
+                                           String stripPrefix,
+                                           String variantName) throws Exception {
+        String finalName = insp.displayName;
+        if (variantName != null && !variantName.isEmpty()) {
+            finalName = insp.displayName + " - " + variantName;
         }
-        if (!dstDir.mkdirs()) throw new IllegalStateException("Failed to create mod folder");
+        String effectivePrefix = stripPrefix != null ? stripPrefix : "";
 
-        int extracted = 0;
-        byte[] buf = new byte[32768];
-        String canonRoot = dstDir.getCanonicalPath() + File.separator;
-        try (InputStream is = ctx.getContentResolver().openInputStream(uri)) {
-            if (is == null) throw new IllegalArgumentException("Could not reopen selected file");
-            ZipInputStream zis = new ZipInputStream(is);
-            ZipEntry ze;
-            while ((ze = zis.getNextEntry()) != null) {
-                if (ze.isDirectory()) { zis.closeEntry(); continue; }
-                String n = ze.getName().replace('\\', '/');
-                while (n.startsWith("/")) n = n.substring(1);
-                if (n.isEmpty() || n.contains("__MACOSX/")) { zis.closeEntry(); continue; }
-                if (!stripPrefix.isEmpty()) {
-                    if (!n.startsWith(stripPrefix)) { zis.closeEntry(); continue; }
-                    n = n.substring(stripPrefix.length());
+        File dstDir = allocateModDir(ctx, finalName);
+        String id = dstDir.getName();
+        int extracted;
+        try {
+            if (insp.isStandardZip) {
+                try {
+                    extracted = extractZip(insp.tempFile, dstDir, effectivePrefix);
+                } catch (Exception zipErr) {
+                    deleteTree(dstDir);
+                    if (!dstDir.mkdirs()) throw new IllegalStateException("Failed to recreate mod folder");
+                    extracted = extractSevenZip(insp.tempFile, dstDir, effectivePrefix);
                 }
-                if (n.isEmpty() || n.contains("..")) { zis.closeEntry(); continue; }
-                // Skip PC-only Mod Engine DLL/INI files so they don't clutter the mod index
-                String low = n.toLowerCase(Locale.ROOT);
-                if (low.equals("dinput8.dll") || low.equals("modengine.ini") || low.endsWith(".txt") || low.endsWith(".md")) {
-                    zis.closeEntry();
-                    continue;
-                }
-                File outFile = new File(dstDir, n);
-                String canonOut = outFile.getCanonicalPath();
-                if (!canonOut.startsWith(canonRoot)) { zis.closeEntry(); continue; }
-                File parent = outFile.getParentFile();
-                if (parent != null && !parent.exists()) parent.mkdirs();
-                try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    int r;
-                    while ((r = zis.read(buf)) > 0) fos.write(buf, 0, r);
-                }
-                extracted++;
-                zis.closeEntry();
+            } else {
+                extracted = extractSevenZip(insp.tempFile, dstDir, effectivePrefix);
             }
         } catch (Exception e) {
             deleteTree(dstDir);
@@ -306,26 +352,342 @@ final class ModManager {
             deleteTree(dstDir);
             throw new IllegalArgumentException("No mod asset files found in archive");
         }
-
-        // Write mod_info.json with friendly name
-        try (FileOutputStream fos = new FileOutputStream(new File(dstDir, META_FILE))) {
-            JSONObject meta = new JSONObject();
-            meta.put("name", cleanName);
-            fos.write(meta.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) { }
-
-        // Put newly imported mod at top of priority list and enabled
-        List<String> order = savedOrder(p);
-        order.remove(id);
-        order.add(0, id);
-        saveOrder(p, order);
-        setEnabled(p, id, true);
-
-        return new ModEntry(id, cleanName, dstDir.getAbsolutePath(), extracted, true);
+        return finalizeInstalledMod(p, dstDir, id, finalName, extracted);
     }
 
-    private static String detectStripPrefix(List<String> paths) {
-        // 1. Prefer the shallowest directory containing a known Sekiro asset folder (parts/, chr/, param/, etc.)
+    /**
+     * Imports an extracted mod folder picked via ACTION_OPEN_DOCUMENT_TREE.
+     * Supports picking either a mod root folder (containing parts/, chr/, etc.),
+     * directly picking a Sekiro asset folder (such as parts/ or chr/),
+     * or picking a folder with loose .partsbnd.dcx / .chrbnd.dcx files.
+     */
+    static ModEntry importFolder(Context ctx, SharedPreferences p, Uri treeUri) throws Exception {
+        ContentResolver cr = ctx.getContentResolver();
+        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
+
+        String pickedName = queryDocumentName(cr, rootDocUri);
+        if (pickedName == null || pickedName.trim().isEmpty()) {
+            pickedName = lastSegment(rootDocId);
+        }
+        if (pickedName == null || pickedName.trim().isEmpty()) {
+            pickedName = "ModFolder_" + (System.currentTimeMillis() % 100000);
+        }
+        pickedName = pickedName.trim();
+
+        boolean pickedIsSekiroRoot = SEKIRO_ROOT_DIRS.contains(pickedName.toLowerCase(Locale.ROOT));
+        String modDisplayName = pickedName;
+        if (pickedIsSekiroRoot) {
+            // Try to include parent folder name from docId (e.g. "Download/MySkin/parts" -> "MySkin (parts)")
+            String parentName = parentSegment(rootDocId);
+            if (parentName != null && !parentName.isEmpty()
+                    && !parentName.equalsIgnoreCase("Download")
+                    && !parentName.equalsIgnoreCase("Emulation")) {
+                modDisplayName = parentName + " (" + pickedName + ")";
+            } else {
+                modDisplayName = "Custom " + pickedName + " Mod";
+            }
+        }
+
+        // Collect all files under treeUri
+        List<FolderFile> files = new ArrayList<>();
+        String initialPrefix = pickedIsSekiroRoot ? (pickedName.toLowerCase(Locale.ROOT) + "/") : "";
+        walkDocumentTree(cr, treeUri, rootDocId, initialPrefix, files, 0);
+        if (files.isEmpty()) {
+            throw new IllegalArgumentException("Selected folder has no files");
+        }
+
+        List<String> relPaths = new ArrayList<>(files.size());
+        for (FolderFile ff : files) relPaths.add(ff.relPath);
+        String stripPrefix = pickedIsSekiroRoot ? "" : detectSingleStripPrefix(relPaths);
+
+        File dstDir = allocateModDir(ctx, modDisplayName);
+        String id = dstDir.getName();
+        String canonRoot = dstDir.getCanonicalPath() + File.separator;
+        int copied = 0;
+        byte[] buf = new byte[65536];
+        try {
+            for (FolderFile ff : files) {
+                String rel = normalizeRelTarget(ff.relPath, stripPrefix);
+                if (rel == null) continue;
+                File outFile = new File(dstDir, rel);
+                String canonOut = outFile.getCanonicalPath();
+                if (!canonOut.startsWith(canonRoot)) continue;
+                File parent = outFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (InputStream is = cr.openInputStream(ff.uri);
+                     FileOutputStream fos = new FileOutputStream(outFile)) {
+                    if (is == null) continue;
+                    int r;
+                    while ((r = is.read(buf)) > 0) fos.write(buf, 0, r);
+                }
+                copied++;
+            }
+        } catch (Exception e) {
+            deleteTree(dstDir);
+            throw e;
+        }
+
+        if (copied == 0) {
+            deleteTree(dstDir);
+            throw new IllegalArgumentException("No mod asset files found in selected folder");
+        }
+        return finalizeInstalledMod(p, dstDir, id, modDisplayName, copied);
+    }
+
+    private static final class FolderFile {
+        final Uri uri;
+        final String relPath;
+        FolderFile(Uri uri, String relPath) {
+            this.uri = uri;
+            this.relPath = relPath;
+        }
+    }
+
+    private static void walkDocumentTree(ContentResolver cr, Uri treeUri, String docId,
+                                         String prefix, List<FolderFile> out, int depth) {
+        if (depth > 16) return;
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
+        String[] cols = new String[] {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = cr.query(childrenUri, cols, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String childId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if ("__MACOSX".equals(name)) continue;
+                    walkDocumentTree(cr, treeUri, childId, prefix + name + "/", out, depth + 1);
+                } else {
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId);
+                    out.add(new FolderFile(fileUri, prefix + name));
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static List<String> listZipPaths(File zipFile) throws Exception {
+        List<String> paths = new ArrayList<>();
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
+            ZipEntry ze;
+            while ((ze = zis.getNextEntry()) != null) {
+                if (!ze.isDirectory()) {
+                    String n = cleanEntryPath(ze.getName());
+                    if (n != null) paths.add(n);
+                }
+                zis.closeEntry();
+            }
+        }
+        return paths;
+    }
+
+    private static List<String> listSevenZipPaths(File arcFile) throws Exception {
+        List<String> paths = new ArrayList<>();
+        RandomAccessFile raf = null;
+        IInArchive inArchive = null;
+        try {
+            raf = new RandomAccessFile(arcFile, "r");
+            inArchive = SevenZip.openInArchive(null, new RandomAccessFileInStream(raf));
+            ISimpleInArchive simple = inArchive.getSimpleInterface();
+            for (ISimpleInArchiveItem item : simple.getArchiveItems()) {
+                if (item.isFolder()) continue;
+                String n = cleanEntryPath(item.getPath());
+                if (n != null) paths.add(n);
+            }
+        } finally {
+            if (inArchive != null) try { inArchive.close(); } catch (Exception ignored) { }
+            if (raf != null) try { raf.close(); } catch (Exception ignored) { }
+        }
+        return paths;
+    }
+
+    private static int extractZip(File zipFile, File dstDir, String stripPrefix) throws Exception {
+        int extracted = 0;
+        byte[] buf = new byte[65536];
+        String canonRoot = dstDir.getCanonicalPath() + File.separator;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
+            ZipEntry ze;
+            while ((ze = zis.getNextEntry()) != null) {
+                if (ze.isDirectory()) { zis.closeEntry(); continue; }
+                String n = cleanEntryPath(ze.getName());
+                String rel = n != null ? normalizeRelTarget(n, stripPrefix) : null;
+                if (rel == null) { zis.closeEntry(); continue; }
+                File outFile = new File(dstDir, rel);
+                if (!outFile.getCanonicalPath().startsWith(canonRoot)) { zis.closeEntry(); continue; }
+                File parent = outFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    int r;
+                    while ((r = zis.read(buf)) > 0) fos.write(buf, 0, r);
+                }
+                extracted++;
+                zis.closeEntry();
+            }
+        }
+        return extracted;
+    }
+
+    private static int extractSevenZip(File arcFile, File dstDir, String stripPrefix) throws Exception {
+        int extracted = 0;
+        String canonRoot = dstDir.getCanonicalPath() + File.separator;
+        RandomAccessFile raf = null;
+        IInArchive inArchive = null;
+        try {
+            raf = new RandomAccessFile(arcFile, "r");
+            inArchive = SevenZip.openInArchive(null, new RandomAccessFileInStream(raf));
+            ISimpleInArchive simple = inArchive.getSimpleInterface();
+            for (ISimpleInArchiveItem item : simple.getArchiveItems()) {
+                if (item.isFolder()) continue;
+                String n = cleanEntryPath(item.getPath());
+                String rel = n != null ? normalizeRelTarget(n, stripPrefix) : null;
+                if (rel == null) continue;
+                File outFile = new File(dstDir, rel);
+                if (!outFile.getCanonicalPath().startsWith(canonRoot)) continue;
+                File parent = outFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    final IOException[] writeErr = new IOException[1];
+                    ExtractOperationResult res = item.extractSlow(data -> {
+                        try {
+                            fos.write(data);
+                            return data.length;
+                        } catch (IOException e) {
+                            writeErr[0] = e;
+                            return 0;
+                        }
+                    });
+                    if (writeErr[0] != null) throw writeErr[0];
+                    if (res != ExtractOperationResult.OK) {
+                        throw new IOException("Archive extract error (" + res + ") on " + n);
+                    }
+                }
+                extracted++;
+            }
+        } finally {
+            if (inArchive != null) try { inArchive.close(); } catch (Exception ignored) { }
+            if (raf != null) try { raf.close(); } catch (Exception ignored) { }
+        }
+        return extracted;
+    }
+
+    private static String cleanEntryPath(String raw) {
+        if (raw == null) return null;
+        String n = raw.replace('\\', '/');
+        while (n.startsWith("/")) n = n.substring(1);
+        if (n.isEmpty() || n.contains("__MACOSX/") || n.contains("..")) return null;
+        return n;
+    }
+
+    /**
+     * Strips the chosen prefix, filters out PC-only DLL/INI/README files, and
+     * auto-places loose Sekiro asset files (like *.partsbnd.dcx) into their
+     * proper Sekiro subdirectory when the archive/folder had no parts/ wrapper.
+     */
+    private static String normalizeRelTarget(String n, String stripPrefix) {
+        if (stripPrefix != null && !stripPrefix.isEmpty()) {
+            if (!n.startsWith(stripPrefix)) return null;
+            n = n.substring(stripPrefix.length());
+        }
+        while (n.startsWith("/")) n = n.substring(1);
+        if (n.isEmpty() || n.contains("..")) return null;
+
+        String low = n.toLowerCase(Locale.ROOT);
+        String base = low.contains("/") ? low.substring(low.lastIndexOf('/') + 1) : low;
+        if (base.equals("dinput8.dll") || base.equals("modengine.ini")
+                || base.endsWith(".txt") || base.endsWith(".md")
+                || base.endsWith(".url") || base.endsWith(".exe")
+                || base.endsWith(".bat") || base.equals("thumbs.db")
+                || base.equals(".ds_store")) {
+            return null;
+        }
+
+        // If already under a known Sekiro root dir or regulation.bin, keep path as-is
+        int sl = n.indexOf('/');
+        if (sl > 0) {
+            String top = n.substring(0, sl).toLowerCase(Locale.ROOT);
+            if (SEKIRO_ROOT_DIRS.contains(top)) return n;
+        } else if (low.equals("regulation.bin")) {
+            return n;
+        }
+
+        // Loose file without Sekiro root dir: auto-route by Sekiro binder extension
+        String autoDir = autoTargetSubdir(base);
+        if (autoDir != null) return autoDir + "/" + n;
+        return n;
+    }
+
+    private static String autoTargetSubdir(String lowerFilename) {
+        if (lowerFilename.contains(".partsbnd")) return "parts";
+        if (lowerFilename.contains(".chrbnd") || lowerFilename.contains(".anibnd")
+                || lowerFilename.contains(".texbnd") || lowerFilename.contains(".behbnd")) return "chr";
+        if (lowerFilename.contains(".parambnd")) return "param/gameparam";
+        if (lowerFilename.contains(".msgbnd")) return "msg";
+        if (lowerFilename.contains(".mtdbnd")) return "mtd";
+        if (lowerFilename.contains(".ffxbnd")) return "sfx";
+        if (lowerFilename.contains(".objbnd")) return "obj";
+        if (lowerFilename.contains(".mapbnd")) return "map";
+        if (lowerFilename.contains(".menubnd")) return "menu";
+        if (lowerFilename.endsWith(".fsb") || lowerFilename.endsWith(".fev")
+                || lowerFilename.endsWith(".bnk") || lowerFilename.endsWith(".wem")) return "sound";
+        if (lowerFilename.endsWith(".tpf.dcx") || lowerFilename.endsWith(".tpf")) {
+            if (lowerFilename.startsWith("am_") || lowerFilename.startsWith("bd_")
+                    || lowerFilename.startsWith("hd_") || lowerFilename.startsWith("lg_")
+                    || lowerFilename.startsWith("wp_") || lowerFilename.startsWith("fc_")) {
+                return "parts";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Finds distinct Sekiro mod roots inside an archive. If a pack contains
+     * multiple skins (e.g. "SkinA/parts/...", "SkinB/parts/..."), returns one
+     * VariantOption per skin so the user can pick which one to install.
+     */
+    private static List<VariantOption> detectVariants(List<String> paths) {
+        LinkedHashMap<String, Integer> rootCounts = new LinkedHashMap<>();
+        for (String p : paths) {
+            String[] segs = p.split("/");
+            for (int i = 0; i < segs.length; i++) {
+                String segLow = segs[i].toLowerCase(Locale.ROOT);
+                boolean isRoot = (i < segs.length - 1 && SEKIRO_ROOT_DIRS.contains(segLow))
+                        || segLow.equals("regulation.bin");
+                if (isRoot) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = 0; k < i; k++) sb.append(segs[k]).append('/');
+                    String pref = sb.toString();
+                    Integer cur = rootCounts.get(pref);
+                    rootCounts.put(pref, (cur == null ? 0 : cur) + 1);
+                    break;
+                }
+            }
+        }
+
+        if (rootCounts.size() >= 2) {
+            List<VariantOption> out = new ArrayList<>();
+            for (Map.Entry<String, Integer> e : rootCounts.entrySet()) {
+                String pref = e.getKey();
+                String label = pref.isEmpty() ? "Root files" : pref.substring(0, pref.length() - 1);
+                out.add(new VariantOption(label, pref, e.getValue()));
+            }
+            return out;
+        }
+        if (rootCounts.size() == 1) {
+            Map.Entry<String, Integer> only = rootCounts.entrySet().iterator().next();
+            return Collections.singletonList(new VariantOption("", only.getKey(), only.getValue()));
+        }
+
+        // Fallback: no explicit Sekiro root dir found (e.g. loose .partsbnd.dcx files)
+        String fallback = detectSingleStripPrefix(paths);
+        return Collections.singletonList(new VariantOption("", fallback, paths.size()));
+    }
+
+    private static String detectSingleStripPrefix(List<String> paths) {
         String best = null;
         int bestDepth = Integer.MAX_VALUE;
         for (String p : paths) {
@@ -345,7 +707,7 @@ final class ModManager {
         }
         if (best != null) return best;
 
-        // 2. Fallback: if every entry shares one top-level wrapper folder, strip it
+        // If every entry shares one top-level wrapper folder, strip it
         String firstTop = null;
         for (String p : paths) {
             int sl = p.indexOf('/');
@@ -357,16 +719,76 @@ final class ModManager {
         return firstTop != null ? firstTop : "";
     }
 
+    private static File allocateModDir(Context ctx, String displayName) {
+        String baseId = displayName.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (baseId.isEmpty()) baseId = "mod";
+        File root = modsRoot(ctx);
+        String id = baseId;
+        File dstDir = new File(root, id);
+        int suffix = 2;
+        while (dstDir.exists()) {
+            id = baseId + "_" + suffix++;
+            dstDir = new File(root, id);
+        }
+        if (!dstDir.mkdirs()) throw new IllegalStateException("Failed to create mod folder");
+        return dstDir;
+    }
+
+    private static ModEntry finalizeInstalledMod(SharedPreferences p, File dstDir,
+                                                 String id, String displayName, int fileCount) {
+        try (FileOutputStream fos = new FileOutputStream(new File(dstDir, META_FILE))) {
+            JSONObject meta = new JSONObject();
+            meta.put("name", displayName);
+            fos.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
+
+        List<String> order = savedOrder(p);
+        order.remove(id);
+        order.add(0, id);
+        saveOrder(p, order);
+        setEnabled(p, id, true);
+
+        return new ModEntry(id, displayName, dstDir.getAbsolutePath(), fileCount, true);
+    }
+
+    private static String stripArchiveExt(String name) {
+        String low = name.toLowerCase(Locale.ROOT);
+        String[] exts = {".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2"};
+        for (String ext : exts) {
+            if (low.endsWith(ext) && name.length() > ext.length()) {
+                return name.substring(0, name.length() - ext.length()).trim();
+            }
+        }
+        return name.trim();
+    }
+
     private static String queryDisplayName(Context ctx, Uri uri) {
         try (Cursor c = ctx.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) return c.getString(0);
         } catch (Exception ignored) { }
-        String last = uri.getLastPathSegment();
-        if (last != null) {
-            int sl = Math.max(last.lastIndexOf('/'), last.lastIndexOf(':'));
-            return sl >= 0 ? last.substring(sl + 1) : last;
-        }
+        return lastSegment(uri.getLastPathSegment());
+    }
+
+    private static String queryDocumentName(ContentResolver cr, Uri docUri) {
+        try (Cursor c = cr.query(docUri, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0);
+        } catch (Exception ignored) { }
         return null;
+    }
+
+    private static String lastSegment(String s) {
+        if (s == null) return null;
+        int sl = Math.max(s.lastIndexOf('/'), s.lastIndexOf(':'));
+        return sl >= 0 ? s.substring(sl + 1) : s;
+    }
+
+    private static String parentSegment(String s) {
+        if (s == null) return null;
+        int sl = s.lastIndexOf('/');
+        if (sl <= 0) return null;
+        String up = s.substring(0, sl);
+        int sl2 = Math.max(up.lastIndexOf('/'), up.lastIndexOf(':'));
+        return sl2 >= 0 ? up.substring(sl2 + 1) : up;
     }
 
     private static void deleteTree(File f) {
