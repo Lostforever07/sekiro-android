@@ -775,8 +775,8 @@ public class SottrActivity extends SDLActivity {
         String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, defBias);
         nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : defBias);
         nativeSetenv("W64_GFX_TEX_QUAL", texQual);
-        String colorGrade = prefs.getString(Launcher.PREF_COLOR_GRADE, "sekiro_cc");
-        nativeSetenv("SOTTR_COLOR_GRADE", (colorGrade != null && !colorGrade.isEmpty()) ? colorGrade : "sekiro_cc");
+        String colorGrade = prefs.getString(Launcher.PREF_COLOR_GRADE, "off");
+        nativeSetenv("SOTTR_COLOR_GRADE", "vivid".equals(colorGrade) ? "vivid" : "off");
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         /* gfx-real-v1/winfg-v1/upscale-v1: always explicit on or off, so
          * a stale env can never enable a path. Language is the one

@@ -108,7 +108,7 @@ public class PadView extends View implements TouchOverlay {
     private float scale = 1f;
     private int lastW, lastH;
     private float lookX, lookY;
-    static final float LOOK_GAIN = 1.0f;
+    static final float LOOK_GAIN = 1.30f;
     private final SparseArray<Integer> owner = new SparseArray<>();
     private float stickCx, stickCy, stickR, lx, ly, rsX0, rsY0;
     private float rStickCx, rStickCy, rStickR, rx, ry;
@@ -358,11 +358,7 @@ public class PadView extends View implements TouchOverlay {
     private RectF selectedBounds() {
         if (selected == -4) return new RectF(rStickCx - rStickR, rStickCy - rStickR, rStickCx + rStickR, rStickCy + rStickR);
         if (selected < 0) return new RectF(stickCx - stickR, stickCy - stickR, stickCx + stickR, stickCy + stickR);
-        if (isDpad(selected)) {
-            RectF g = buttonVisualRect(8);
-            for (int i = 9; i <= 11; i++) g.union(buttonVisualRect(i));
-            return g;
-        }
+
         return buttonVisualRect(selected);
     }
     /** Shift that puts [lo,hi] fully inside [0,extent] (centred if larger). */
@@ -377,11 +373,7 @@ public class PadView extends View implements TouchOverlay {
             rStickFx = (rStickCx + dx) / lastW; rStickFy = (rStickCy + dy) / lastH;
         } else if (selected < 0) {
             stickFx = (stickCx + dx) / lastW; stickFy = (stickCy + dy) / lastH;
-        } else if (isDpad(selected)) {
-            for (int i = 8; i <= 11; i++) {
-                btns[i].customFx = (btns[i].r.centerX() + dx) / lastW;
-                btns[i].customFy = (btns[i].r.centerY() + dy) / lastH;
-            }
+
         } else {
             btns[selected].customFx = (btns[selected].r.centerX() + dx) / lastW;
             btns[selected].customFy = (btns[selected].r.centerY() + dy) / lastH;
@@ -396,7 +388,7 @@ public class PadView extends View implements TouchOverlay {
         float dx = shiftToFit(b.left, b.right, lastW), dy = shiftToFit(b.top, b.bottom, lastH);
         if (dx != 0 || dy != 0) { shiftSelected(dx, dy); layoutPad(lastW, lastH); }
     }
-    public String selectedName() { return selected == -4 ? "Right Joystick" : selected < 0 ? "Left Joystick" : isDpad(selected) ? "D-Pad" : btns[selected].id; }
+    public String selectedName() { return selected == -4 ? "Right Joystick" : selected < 0 ? "Left Joystick" : btns[selected].id; }
     public float getOpacity() { return opacity; }
     public void setOpacity(float o) { opacity = Math.max(0.2f, Math.min(1f, o)); invalidate(); }
     public void adjustSelectedSize(float f) {
@@ -406,24 +398,7 @@ public class PadView extends View implements TouchOverlay {
         } else if (selected < 0) {
             // Left joystick only: D-pad/right stick untouched.
             stickSize = Math.max(0.4f, Math.min(2.2f, stickSize * f));
-        } else if (isDpad(selected)) {
-            // D-pad only: all four buttons + cross spacing scale
-            // together, never one button alone, joystick untouched.
-            float cx = 0, cy = 0;
-            for (int i = 8; i <= 11; i++) { cx += btns[i].r.centerX(); cy += btns[i].r.centerY(); }
-            cx /= 4f; cy /= 4f;
-            // Spacing uses the factor the clamped size actually got:
-            // before, repeated +/- past 0.4/2.2 kept spreading or
-            // collapsing the cross while the buttons stopped resizing.
-            float oldSize = btns[8].customSize;
-            float newSize = Math.max(0.4f, Math.min(2.2f, oldSize * f));
-            float eff = oldSize > 0 ? newSize / oldSize : 1f;
-            for (int i = 8; i <= 11; i++) {
-                float nx = cx + (btns[i].r.centerX() - cx) * eff;
-                float ny = cy + (btns[i].r.centerY() - cy) * eff;
-                if (lastW > 0) { btns[i].customFx = nx / lastW; btns[i].customFy = ny / lastH; }
-                btns[i].customSize = newSize;
-            }
+
         } else {
             btns[selected].customSize = Math.max(0.4f, Math.min(2.2f, btns[selected].customSize * f));
         }
@@ -483,26 +458,7 @@ public class PadView extends View implements TouchOverlay {
     }
 
     private void layoutPad(int w, int h) {
-        if (!dpadNormalized && w > 0) {
-            dpadNormalized = true;
-            boolean any = false; float cx = 0, cy = 0, sz = 0; int n = 0;
-            for (int i = 8; i <= 11; i++) if (btns[i].customFx >= 0) {
-                any = true; cx += btns[i].customFx * w; cy += btns[i].customFy * h; sz += btns[i].customSize; n++;
-            }
-            if (any && n > 0) {
-                // Old saves could have the four D-pad buttons scattered
-                // (dragged one by one). Re-form the bound cross around
-                // their centre so the group starts intact.
-                cx /= n; cy /= n; sz /= n;
-                float dd = Math.min(w, h) / 12f * scale * 1.02f * sz;
-                float[][] off = {{0, -dd}, {0, dd}, {-dd, 0}, {dd, 0}};
-                for (int i = 8; i <= 11; i++) {
-                    btns[i].customFx = (cx + off[i - 8][0]) / w;
-                    btns[i].customFy = (cy + off[i - 8][1]) / h;
-                    btns[i].customSize = sz;
-                }
-            }
-        }
+        dpadNormalized = true;
         // Controller scaling (Tweaks): one unit drives every button,
         // stick and anchor, so the whole pad grows/shrinks together.
         if (!layoutAMigrated) {
@@ -630,11 +586,7 @@ public class PadView extends View implements TouchOverlay {
                 cv.drawCircle(rStickCx, rStickCy, rStickR + 6, editRing);
             } else if (selected < 0) {
                 cv.drawCircle(stickCx, stickCy, stickR + 6, editRing);
-            } else if (isDpad(selected)) {
-                RectF g = new RectF(btns[8].r);
-                for (int i = 9; i <= 11; i++) g.union(btns[i].r);
-                g.inset(-6, -6);
-                cv.drawRoundRect(g, g.height() * 0.25f, g.height() * 0.25f, editRing);
+
             } else {
                 tmpRect.set(btns[selected].r);
                 tmpRect.inset(-4, -4);
@@ -758,13 +710,7 @@ public class PadView extends View implements TouchOverlay {
                 // Left joystick only: D-pad/right stick stay.
                 stickFx = clamp01((snapStickX + dx) / lastW);
                 stickFy = clamp01((snapStickY + dy) / lastH);
-            } else if (isDpad(selected)) {
-                // Bound group: all four D-pad buttons move together,
-                // cross shape preserved, joystick stays where it is.
-                for (int i = 8; i <= 11; i++) {
-                    btns[i].customFx = clamp01((snapX[i] + dx) / lastW);
-                    btns[i].customFy = clamp01((snapY[i] + dy) / lastH);
-                }
+
             } else {
                 btns[selected].customFx = clamp01((snapX[selected] + dx) / lastW);
                 btns[selected].customFy = clamp01((snapY[selected] + dy) / lastH);

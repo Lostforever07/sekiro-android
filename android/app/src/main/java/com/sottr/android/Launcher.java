@@ -1295,7 +1295,7 @@ public class Launcher extends Activity {
     private TextView uiText(float units, int color) {
         TextView t = new TextView(this);
         t.setTypeface(uiFont);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(units));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(units * 1.12f));
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
         return t;
@@ -1737,11 +1737,11 @@ public class Launcher extends Activity {
                 showStatus(R.string.launcher_import_first);
             }
         });
-        String[] homeNames = {"PLAY", "PERFORMANCE", "CONTROLS", "MODS", "STORAGE", "EXIT"};
+        String[] homeNames = {"PLAY", "PERFORMANCE", "CONTROLS", "MODS", "STORAGE", "EXIT", "EXPORT LOG"};
         RowButton[] menu = new RowButton[homeNames.length];
         menu[0] = play;
-        int itemH = u(96);
-        int itemStep = u(110);
+        int itemH = u(88);
+        int itemStep = u(100);
         for (int i = 0; i < menu.length; i++) {
             if (menu[i] == null) menu[i] = new RowButton(RowButton.MENU);
             menu[i].setRow(homeNames[i], null, null);
@@ -1755,6 +1755,7 @@ public class Launcher extends Activity {
         menu[3].setOnClickListener(v -> showModsDialog());
         menu[4].setOnClickListener(v -> showScreen(SCREEN_OPTIONS));
         menu[5].setOnClickListener(v -> finish());
+        menu[6].setOnClickListener(v -> exportRuntimeLog());
         screenRoots[SCREEN_HOME] = home;
         place(root, home, 0, 0, screenW, screenH);
 
@@ -1847,22 +1848,24 @@ public class Launcher extends Activity {
 
         addSettingRow(picCard, "Color grading",
             () -> {
-                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "sekiro_cc");
-                if ("vivid".equals(g)) return "Vivid";
-                if ("off".equals(g)) return "Off (Original)";
-                return "Sekiro Colour Correction";
+                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "off");
+                return "vivid".equals(g) ? "Vivid" : "Off (Original)";
             },
-            "Removes Sekiro's grey filter and boosts vibrance inside SGSR1 at 0 FPS cost.",
-            () -> showRadioDialog("Color grading",
-                new String[]{"Sekiro Colour Correction (Default)", "Vivid", "Off (Original)"},
-                new String[]{"sekiro_cc", "vivid", "off"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "sekiro_cc"),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(PREF_COLOR_GRADE, val)
-                        .apply();
-                    refreshUiRows();
-                }));
+            "Boosts vibrance and removes Sekiro's grey tint inside SGSR1 at 0 FPS cost.",
+            () -> {
+                String cur = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "off");
+                if (!"vivid".equals(cur)) cur = "off";
+                showRadioDialog("Color grading",
+                    new String[]{"Off (Original)", "Vivid"},
+                    new String[]{"off", "vivid"},
+                    cur,
+                    val -> {
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_COLOR_GRADE, val)
+                            .apply();
+                        refreshUiRows();
+                    });
+            });
 
         addSettingRow(picCard, "Upscaler",
             () -> {
@@ -2395,24 +2398,34 @@ public class Launcher extends Activity {
         footer = new FooterView();
         place(root, footer, contentX, u(1092), contentW, u(104));
 
-        // Import progress / status, same gold glass, above the footer.
+        // Centered high-visibility status / error / progress card (tap to dismiss when idle)
         progressPanel = new LinearLayout(this);
         progressPanel.setVisibility(View.GONE);
         progressPanel.setOrientation(LinearLayout.VERTICAL);
-        progressPanel.setPadding(u(26), u(16), u(26), u(18));
-        progressPanel.setBackground(rounded(Color.argb(238, 8, 22, 28), GOLD, 12));
+        progressPanel.setPadding(u(36), u(26), u(36), u(26));
+        progressPanel.setElevation(dp(14));
+        progressPanel.setBackground(rounded(Color.argb(246, 12, 24, 24), GOLD, 18));
+        progressPanel.setOnClickListener(v -> {
+            if (importer == null) {
+                ui.removeCallbacks(hideStatus);
+                progressPanel.setVisibility(View.GONE);
+            }
+        });
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setOrientation(LinearLayout.HORIZONTAL);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        status = uiText(23, CREAM);
-        status.setMaxLines(3);
+        status = uiText(28, CREAM);
+        status.setTypeface(uiFont, Typeface.BOLD);
+        status.setGravity(Gravity.CENTER);
+        status.setMaxLines(4);
+        status.setLineSpacing(0, 1.15f);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusRow.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         cancelBtn = new Button(this);
         cancelBtn.setText(R.string.btn_cancel);
         cancelBtn.setTypeface(uiFont);
         cancelBtn.setAllCaps(true);
-        cancelBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(23));
+        cancelBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, u(24));
         cancelBtn.setTextColor(Color.rgb(255, 220, 200));
         cancelBtn.setFocusable(false);
         cancelBtn.setBackground(rounded(Color.argb(230, 130, 38, 28), Color.argb(230, 235, 110, 90), 10));
@@ -2427,12 +2440,11 @@ public class Launcher extends Activity {
         bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.argb(90, 255, 255, 255)));
         bar.setVisibility(View.GONE);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, u(14));
-        barLp.topMargin = u(14);
+                ViewGroup.LayoutParams.MATCH_PARENT, u(16));
+        barLp.topMargin = u(16);
         progressPanel.addView(bar, barLp);
-        FrameLayout.LayoutParams ppLp = new FrameLayout.LayoutParams(contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ppLp.leftMargin = contentX;
-        ppLp.topMargin = u(952);
+        int ppW = Math.min(contentW, Math.round(screenW * 0.66f));
+        FrameLayout.LayoutParams ppLp = new FrameLayout.LayoutParams(ppW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         root.addView(progressPanel, ppLp);
 
         updateSettingButtons();
@@ -3256,9 +3268,19 @@ public class Launcher extends Activity {
     private void showStatus(CharSequence msg) {
         if (status == null) return;
         status.setText(msg);
-        if (progressPanel != null) progressPanel.setVisibility(View.VISIBLE);
+        if (progressPanel != null) {
+            String low = msg != null ? msg.toString().toLowerCase(Locale.ROOT) : "";
+            boolean isErr = low.contains("fail") || low.contains("error") || low.contains("cannot") || low.contains("not supported");
+            if (isErr) {
+                progressPanel.setBackground(rounded(Color.argb(248, 38, 14, 14), Color.rgb(235, 102, 92), 18));
+            } else {
+                progressPanel.setBackground(rounded(Color.argb(246, 12, 24, 24), GOLD, 18));
+            }
+            progressPanel.setVisibility(View.VISIBLE);
+            progressPanel.bringToFront();
+        }
         ui.removeCallbacks(hideStatus);
-        if (importer == null) ui.postDelayed(hideStatus, 4000);
+        if (importer == null) ui.postDelayed(hideStatus, 4500);
     }
     private void showStatus(int res) { showStatus(getString(res)); }
     private final Runnable hideStatus = () -> {
