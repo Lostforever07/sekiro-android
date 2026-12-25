@@ -61,5 +61,5 @@ android {
 dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
-    implementation("io.github.realburst:unrar5j:3.0.0")
+    implementation("io.github.realburst:arcana:1.0.8")
 }

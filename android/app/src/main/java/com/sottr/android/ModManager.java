@@ -8,7 +8,8 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 
-import be.stef.rar.RarArchive;
+import be.stef.arcana.Arcana;
+import be.stef.arcana.ArcanaEntry;
 
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
@@ -18,9 +19,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -505,17 +504,11 @@ final class ModManager {
 
     private static List<String> listRarPaths(File rarFile) throws Exception {
         List<String> paths = new ArrayList<>();
-        try (SeekableByteChannel ch = Files.newByteChannel(rarFile.toPath())) {
-            RarArchive arc = RarArchive.open(ch, null);
-            arc.setMaxDictionarySize(128L * 1024 * 1024);
-            if (arc.areHeadersLocked()) {
-                throw new IllegalArgumentException("Password-protected RAR archive is not supported");
-            }
-            for (RarArchive.Entry entry : arc.getEntries()) {
-                if (entry.isDirectory()) continue;
-                String n = cleanEntryPath(entry.getName());
-                if (n != null) paths.add(n);
-            }
+        for (ArcanaEntry entry : Arcana.listEntries(rarFile)) {
+            String raw = entry.getName();
+            if (raw == null || raw.endsWith("/") || raw.endsWith("\\")) continue;
+            String n = cleanEntryPath(raw);
+            if (n != null) paths.add(n);
         }
         return paths;
     }
@@ -572,33 +565,50 @@ final class ModManager {
     }
 
     private static int extractRar(File rarFile, File dstDir, String stripPrefix) throws Exception {
-        int extracted = 0;
-        String canonRoot = dstDir.getCanonicalPath() + File.separator;
-        try (SeekableByteChannel ch = Files.newByteChannel(rarFile.toPath())) {
-            RarArchive arc = RarArchive.open(ch, null);
-            arc.setMaxDictionarySize(128L * 1024 * 1024);
-            if (arc.areHeadersLocked()) {
-                throw new IllegalArgumentException("Password-protected RAR archive is not supported");
-            }
-            for (RarArchive.Entry entry : arc.getEntries()) {
-                if (entry.isDirectory()) continue;
-                String n = cleanEntryPath(entry.getName());
+        File stageDir = new File(rarFile.getParentFile(), "rar_stage_" + System.nanoTime());
+        if (!stageDir.mkdirs()) {
+            throw new IllegalStateException("Could not create temporary extraction folder");
+        }
+        try {
+            Arcana.extractTo(rarFile, stageDir);
+            String canonRoot = dstDir.getCanonicalPath() + File.separator;
+            return moveStagedFiles(stageDir, "", dstDir, canonRoot, stripPrefix);
+        } finally {
+            deleteTree(stageDir);
+        }
+    }
+
+    private static int moveStagedFiles(File dir, String relPrefix, File dstDir,
+                                       String canonRoot, String stripPrefix) throws Exception {
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0;
+        int moved = 0;
+        byte[] buf = new byte[65536];
+        for (File f : kids) {
+            String relPath = relPrefix.isEmpty() ? f.getName() : (relPrefix + "/" + f.getName());
+            if (f.isDirectory()) {
+                if ("__MACOSX".equals(f.getName())) continue;
+                moved += moveStagedFiles(f, relPath, dstDir, canonRoot, stripPrefix);
+            } else {
+                String n = cleanEntryPath(relPath);
                 String rel = n != null ? normalizeRelTarget(n, stripPrefix) : null;
                 if (rel == null) continue;
                 File outFile = new File(dstDir, rel);
                 if (!outFile.getCanonicalPath().startsWith(canonRoot)) continue;
                 File parent = outFile.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
-                try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    arc.extract(entry, fos);
-                } catch (Exception e) {
-                    if (outFile.exists()) outFile.delete();
-                    throw e;
+                if (!f.renameTo(outFile)) {
+                    try (FileInputStream fis = new FileInputStream(f);
+                         FileOutputStream fos = new FileOutputStream(outFile)) {
+                        int r;
+                        while ((r = fis.read(buf)) > 0) fos.write(buf, 0, r);
+                    }
+                    f.delete();
                 }
-                extracted++;
+                moved++;
             }
         }
-        return extracted;
+        return moved;
     }
 
     private static String cleanEntryPath(String raw) {
