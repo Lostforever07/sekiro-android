@@ -121,6 +121,18 @@ void main()
 		}
 	}
 
+	// Color grading (LevelsPlus + Vibrance, 0 FPS cost inside SGSR1 pass):
+	// pc.pad0 = { inBlack, inWhite, gamma, vibrance }; active when pc.pad0.y > 0.0.
+	if (pc.pad0.y > 0.0) {
+		vec3 c = clamp((color.xyz - vec3(pc.pad0.x)) / max(pc.pad0.y - pc.pad0.x, 0.001), 0.0, 1.0);
+		c = pow(c, vec3(pc.pad0.z));
+		float luma = dot(c, vec3(0.212656, 0.715158, 0.072186));
+		float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+		float vib = pc.pad0.w;
+		c = mix(vec3(luma), c, 1.0 + vib * (1.0 - sign(vib) * sat));
+		color.xyz = clamp(c, 0.0, 1.0);
+	}
+
 	color.w = 1.0;  //assume alpha channel is not used
 	oColor.xyzw = color;
 }

@@ -761,14 +761,22 @@ public class SottrActivity extends SDLActivity {
         nativeSetenv("W64_GRASS_MODE", grassMode);
         String clothOff = prefs.getString(Launcher.PREF_CLOTH_OFF, "1");
         nativeSetenv("W64_CLOTH_OFF", "1".equals(clothOff) ? "1" : "0");
-        String lightBreak = prefs.getString(Launcher.PREF_LIGHT_BREAKABLES, "1");
-        nativeSetenv("W64_LIGHT_BREAKABLES", "1".equals(lightBreak) ? "1" : "0");
-        String lowTex = prefs.getString(Launcher.PREF_LOW_TEX, "128");
-        nativeSetenv("W64_LOW_TEX", lowTex != null ? lowTex : "128");
-        String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, "0.0");
-        nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : "0.0");
         String texQual = prefs.getString(Launcher.PREF_TEX_QUAL, "ultralow");
-        nativeSetenv("W64_GFX_TEX_QUAL", texQual != null && !texQual.isEmpty() ? texQual : "ultralow");
+        if (texQual == null || texQual.isEmpty()) texQual = "ultralow";
+        String defBias = "potato".equals(texQual) ? "4.0"
+                : ("ultralow".equals(texQual) ? "3.0"
+                : ("low".equals(texQual) ? "2.0"
+                : ("medium".equals(texQual) ? "1.0" : "0.0")));
+        String defCap = "potato".equals(texQual) ? "64"
+                : ("ultralow".equals(texQual) ? "128"
+                : ("low".equals(texQual) ? "256" : "0"));
+        String lowTex = prefs.getString(Launcher.PREF_LOW_TEX, defCap);
+        nativeSetenv("W64_LOW_TEX", lowTex != null ? lowTex : defCap);
+        String mipBias = prefs.getString(Launcher.PREF_MIP_LOD_BIAS, defBias);
+        nativeSetenv("W64_MIP_LOD_BIAS", mipBias != null ? mipBias : defBias);
+        nativeSetenv("W64_GFX_TEX_QUAL", texQual);
+        String colorGrade = prefs.getString(Launcher.PREF_COLOR_GRADE, "sekiro_cc");
+        nativeSetenv("SOTTR_COLOR_GRADE", (colorGrade != null && !colorGrade.isEmpty()) ? colorGrade : "sekiro_cc");
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         /* gfx-real-v1/winfg-v1/upscale-v1: always explicit on or off, so
          * a stale env can never enable a path. Language is the one

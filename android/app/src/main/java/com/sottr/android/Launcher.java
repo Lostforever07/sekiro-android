@@ -73,8 +73,8 @@ public class Launcher extends Activity {
     static final String PREF_TEX_QUAL = "tex_quality"; // ultralow | low | medium | high
     static final String PREF_GRASS_MODE = "grass_mode"; // 100 | 50 | off
     static final String PREF_CLOTH_OFF = "cloth_physics_off"; // "0" on | "1" off
-    static final String PREF_LIGHT_BREAKABLES = "light_breakables"; // "1" light | "0" original
     static final String PREF_LOW_TEX = "low_tex_cap"; // "0" native | "256" | "128" | "64"
+    static final String PREF_COLOR_GRADE = "color_grade"; // sekiro_cc | vivid | off
     static final String PREF_CPU_TSO = "cpu_tso_mode"; // "1" smart | "2" balanced | "3" strict
     static final String PREF_CUSTOM_GFX = "custom_gfx_13"; // 13 comma-sep ints 0..3
     private final java.util.List<Runnable> uiRowRefreshers = new java.util.ArrayList<>();
@@ -1790,23 +1790,51 @@ public class Launcher extends Activity {
             () -> {
                 SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
                 String q = sp.getString(PREF_TEX_QUAL, "ultralow");
-                if ("ultralow".equals(q)) return "Ultra Low (saves RAM)";
+                if ("potato".equals(q)) return "Potato (64px)";
+                if ("ultralow".equals(q)) return "Ultra Low (128px)";
+                if ("low".equals(q)) return "Low (256px)";
                 if ("medium".equals(q)) return "Medium";
-                if ("high".equals(q)) return "High";
-                return "Low";
+                if ("high".equals(q)) return "High (Native)";
+                return "Ultra Low (128px)";
             },
-            "Controls texture detail and VRAM usage.",
+            "Sets DXVK mip bias + texture cap together (cuts VRAM bandwidth while keeping UI sharp).",
             () -> showRadioDialog("Texture quality",
-                new String[]{"Ultra Low (best for 8 GB RAM)", "Low", "Medium", "High"},
-                new String[]{"ultralow", "low", "medium", "high"},
+                new String[]{"Potato (64px - max speed)", "Ultra Low (128px - recommended)", "Low (256px)", "Medium", "High (Native)"},
+                new String[]{"potato", "ultralow", "low", "medium", "high"},
                 getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_TEX_QUAL, "ultralow"),
                 val -> {
-                    String bias = "ultralow".equals(val) ? "2.0" : ("low".equals(val) ? "1.0" : "0.0");
+                    String bias = "potato".equals(val) ? "4.0"
+                            : ("ultralow".equals(val) ? "3.0"
+                            : ("low".equals(val) ? "2.0"
+                            : ("medium".equals(val) ? "1.0" : "0.0")));
+                    String cap = "potato".equals(val) ? "64"
+                            : ("ultralow".equals(val) ? "128"
+                            : ("low".equals(val) ? "256" : "0"));
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString(PREF_TEX_QUAL, val)
                         .putString(PREF_MIP_LOD_BIAS, bias)
+                        .putString(PREF_LOW_TEX, cap)
                         .apply();
                     updateSettingButtons();
+                    refreshUiRows();
+                }));
+
+        addSettingRow(picCard, "Color grading",
+            () -> {
+                String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "sekiro_cc");
+                if ("vivid".equals(g)) return "Vivid";
+                if ("off".equals(g)) return "Off (Original)";
+                return "Sekiro Colour Correction";
+            },
+            "Removes Sekiro's grey filter and boosts vibrance inside SGSR1 at 0 FPS cost.",
+            () -> showRadioDialog("Color grading",
+                new String[]{"Sekiro Colour Correction (Default)", "Vivid", "Off (Original)"},
+                new String[]{"sekiro_cc", "vivid", "off"},
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_COLOR_GRADE, "sekiro_cc"),
+                val -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(PREF_COLOR_GRADE, val)
+                        .apply();
                     refreshUiRows();
                 }));
 
@@ -1964,36 +1992,7 @@ public class Launcher extends Activity {
                     refreshUiRows();
                 }));
 
-        addSettingRow(spdCard, "Breakable physics & VFX",
-            () -> "1".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LIGHT_BREAKABLES, "1"))
-                ? "Light (Fastest)" : "Original (Default)",
-            "Freezes/fades broken wood fast, halves SFX particles, and thins decals for higher CPU FPS.",
-            () -> showRadioDialog("Breakable physics & VFX",
-                new String[]{"Light (Fastest - recommended)", "Original (Default)"},
-                new String[]{"1", "0"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LIGHT_BREAKABLES, "1"),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_LIGHT_BREAKABLES, val).apply();
-                    refreshUiRows();
-                }));
 
-        addSettingRow(spdCard, "Texture cap",
-            () -> {
-                String v = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "128");
-                if ("64".equals(v)) return "64px (Ultra-Low)";
-                if ("128".equals(v)) return "128px (Low-Spec)";
-                if ("256".equals(v)) return "256px (Performance)";
-                return "Native (Default)";
-            },
-            "Drops top mips on static world textures to cut VRAM bandwidth (built-in low-spec texture mod).",
-            () -> showRadioDialog("Texture cap",
-                new String[]{"Native (Default)", "256px (Performance)", "128px (Low-Spec)", "64px (Ultra-Low)"},
-                new String[]{"0", "256", "128", "64"},
-                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LOW_TEX, "128"),
-                val -> {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_LOW_TEX, val).apply();
-                    refreshUiRows();
-                }));
 
         addSettingRow(spdCard, "GPU driver",
             () -> driverLabel(getSharedPreferences(PREFS, MODE_PRIVATE)),

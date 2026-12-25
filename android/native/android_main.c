@@ -33,6 +33,7 @@ void sottr_dxvk_modern_init(void);   /* gfx/dxvk_modern/hp_platform.cpp */
 const char *sottrGetVulkanDriverKey(void);  /* vk_driver.cpp: actual driver, for the cache */
 const char *sottrGetVulkanDriverSummary(void);
 const char *sottrGetDetectedGpu(void);
+int sottrHasVulkanBC(void);
 void w64_user32_set_screen(int w, int h);
 void w64_user32_post_input(uint32_t msg, uint64_t wp, uint64_t lp);
 void w64_user32_key_state(int vk, int down);
@@ -943,18 +944,30 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("SOTTR_DXVK_CACHE_DIR", dxvk_ns, 1);
     w64_log_error("[driver] dxvk-only-v2 backend=dxvk-2.7.1 driver=%s actual=%s cache-namespace=%s no-native-fallback=1",
                   vk_mode, vk_actual, dxvk_ns);
-    int is_panvk = (sottrGetVulkanDriverSummary() && strcasestr(sottrGetVulkanDriverSummary(), "panvk"))
-                || (sottrGetDetectedGpu() && strcasestr(sottrGetDetectedGpu(), "panvk"));
-    {
-        const char *vk_sum = sottrGetVulkanDriverSummary();
-        if (vk_sum && (strcasestr(vk_sum, "turnip") || strcasestr(vk_sum, "freedreno"))) {
-            setenv("DXVK_DISABLE_TIMELINE_SEMAPHORES", "1", 0);
-            w64_log_error("[dxvk] Turnip active (%s): DXVK_DISABLE_TIMELINE_SEMAPHORES=1 (binsem)", vk_sum);
-        }
+    const char *det_gpu = sottrGetDetectedGpu();
+    const char *vk_sum = sottrGetVulkanDriverSummary();
+    int is_panvk = (vk_sum && strcasestr(vk_sum, "panvk"))
+                || (det_gpu && strcasestr(det_gpu, "panvk"));
+    int is_turnip = (vk_sum && (strcasestr(vk_sum, "turnip") || strcasestr(vk_sum, "freedreno")));
+    int is_mali = (det_gpu && (strcasestr(det_gpu, "mali") || strcasestr(det_gpu, "immortalis")))
+               || (vk_sum && (strcasestr(vk_sum, "mali") || strcasestr(vk_sum, "immortalis")));
+    int is_mali_low = is_mali && det_gpu && (
+        strcasestr(det_gpu, "g57") || strcasestr(det_gpu, "g52") ||
+        strcasestr(det_gpu, "g68") || strcasestr(det_gpu, "g76") ||
+        strcasestr(det_gpu, "g77") || strcasestr(det_gpu, "g78"));
+    if (is_turnip) {
+        setenv("DXVK_DISABLE_TIMELINE_SEMAPHORES", "1", 0);
+        w64_log_error("[dxvk] Turnip active (%s): DXVK_DISABLE_TIMELINE_SEMAPHORES=1 (binsem)", vk_sum);
     }
     if (is_panvk) {
         setenv("SOTTR_PANVK", "1", 1);
-        w64_log("[diag] PanVK detected: capping VRAM budget to 1536 MiB, (no dxvk.maxChunkSize option in 2.7.1)");
+        w64_log_error("[dxvk] PanVK active: capping VRAM budget to 1536 MiB");
+    } else if (is_mali) {
+        int has_bc = sottrHasVulkanBC();
+        setenv("SOTTR_MALI", "1", 1);
+        if (has_bc == 0) setenv("W64_MALI_NO_BC", "1", 1);
+        w64_log_error("[dxvk] Mali GPU active (gpu='%s', bc=%d, low=%d): GPL=off, strict-barriers, safe-vram",
+                      det_gpu ? det_gpu : "unknown", has_bc, is_mali_low);
     }
 
     int sottr_conf_written = 0;
@@ -999,18 +1012,31 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             int fg_on = (fg_env && atoi(fg_env) > 0);
             const char *og_env = getenv("W64_OPT_GFX");
             int opt_gfx = (!og_env || atoi(og_env) != 0);
-            setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
-            setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", 0);
+            if (!is_mali || is_panvk) {
+                setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
+                setenv("MESA_VK_WSI_PRESENT_MODE", "mailbox", 0);
+            }
             const char *ct_env = getenv("W64_DXVK_COMP_THREADS");
-            int comp_thr = (ct_env && atoi(ct_env) > 0) ? atoi(ct_env) : 1;
+            int default_thr = (is_mali && !is_mali_low) ? 2 : 1;
+            int comp_thr = (ct_env && atoi(ct_env) > 0) ? atoi(ct_env) : default_thr;
+            int max_lat = perf_on("W64_PERF_LATENCY") ? 1 : 2;
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
                 "d3d11.floatControls = False\n"
                 "d3d11.invariantPosition = False\n"
-                "dxgi.maxFrameLatency = 2\n"
+                "dxgi.maxFrameLatency = %d\n"
                 "dxvk.numCompilerThreads = %d\n"
-                "dxvk.trackPipelineLifetime = True\n", comp_thr);
-            if (opt_gfx) {
+                "dxvk.trackPipelineLifetime = True\n", max_lat, comp_thr);
+            if (is_mali && !is_panvk) {
+                /* Stock ARM Mali Vulkan drivers hang/crash on GPL and glitch on relaxed barriers. */
+                fprintf(cf, "dxvk.enableGraphicsPipelineLibrary = False\n");
+                if (opt_gfx) {
+                    fprintf(cf,
+                        "d3d11.constantBufferRangeCheck = False\n"
+                        "dxvk.enableMemoryDefrag = False\n"
+                        "dxgi.syncInterval = 0\n");
+                }
+            } else if (opt_gfx) {
                 fprintf(cf,
                     "d3d11.cachedDynamicResources = a\n"
                     "d3d11.constantBufferRangeCheck = False\n"
@@ -1029,11 +1055,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 if (an && *an && strcmp(an, "0") != 0)
                     fprintf(cf, "d3d11.samplerAnisotropy = 0\n");
             }
-            if (is_panvk) {
+            if (is_panvk || is_mali_low || low_ram0) {
+                /* PanVK, mid-range Mali (G57/G68), or <=8 GB devices: cap DXGI VRAM at 1536 MiB */
                 fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
-            } else if (low_ram0) {
-                /* <=8 GB devices: cap DXGI VRAM at 1536 MiB to protect LMK headroom */
-                fprintf(cf, "dxgi.maxDeviceMemory = 1536\n");
+            } else if (is_mali) {
+                /* High-end Mali (G720/Immortalis) with >8 GB RAM */
+                fprintf(cf, "dxgi.maxDeviceMemory = 2048\n");
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);

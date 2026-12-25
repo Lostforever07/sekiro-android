@@ -388,9 +388,9 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 a1 = reinterpret_cast<uint64_t>(&low_desc);
                 a2 = reinterpret_cast<uint64_t>(reinterpret_cast<const D3D11_SUBRESOURCE_DATA*>(a2) + skip);
                 d = &low_desc;
-                if (++low_tex_hits == 1 || low_tex_hits % 500 == 0)
-                    w64_log("[tex] W64_LOW_TEX=%d capped #%lu -> %ux%u (mips %u, skipped %u)",
-                            low_tex_cap, low_tex_hits, w, h, low_desc.MipLevels, skip);
+                if (++low_tex_hits == 1 || low_tex_hits == 100 || low_tex_hits % 500 == 0)
+                    w64_log_error("[tex] W64_LOW_TEX=%d TEX2D-capped #%lu -> %ux%u (mips %u, skipped %u)",
+                                  low_tex_cap, low_tex_hits, w, h, low_desc.MipLevels, skip);
             }
         }
         static unsigned long n, bytes;
@@ -415,10 +415,12 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
     }
     case NK_SRV: {              // (this, pResource, pDesc, ppSRView): W64_LOW_TEX MostDetailedMip clamp
         static int low_tex_cap = -1;
+        static unsigned long srv_seen = 0;
         static unsigned long srv_cap_hits = 0;
         if (low_tex_cap < 0) {
             const char* e = getenv("W64_LOW_TEX");
             low_tex_cap = (e && *e) ? atoi(e) : 0;
+            w64_log_error("[tex] NK_SRV active (W64_LOW_TEX=%d)", low_tex_cap);
         }
         uint64_t a2 = a[2];
         D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
@@ -429,6 +431,11 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
             if (rtype == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
                 D3D11_TEXTURE2D_DESC td;
                 reinterpret_cast<ID3D11Texture2D*>(res)->GetDesc(&td);
+                if (srv_seen < 3 && td.MipLevels >= 3 && td.Width >= 256) {
+                    int dim = a2 ? (int)reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC*>(a2)->ViewDimension : -1;
+                    w64_log_error("[tex] SRV sample #%lu %ux%u mips=%u arr=%u bind=0x%x dim=%d",
+                                  ++srv_seen, td.Width, td.Height, td.MipLevels, td.ArraySize, td.BindFlags, dim);
+                }
                 if ((td.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)) == 0 &&
                     td.MipLevels >= 3 &&
                     td.SampleDesc.Count == 1 &&
@@ -438,16 +445,24 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                         w >>= 1; h >>= 1; skip++;
                     }
                     if (skip > 0) {
-                        if (!a2 && td.ArraySize == 1 && (td.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) == 0) {
+                        if (!a2 && (td.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) == 0) {
                             std::memset(&srvd, 0, sizeof(srvd));
                             srvd.Format = td.Format;
-                            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                            srvd.Texture2D.MostDetailedMip = skip;
-                            srvd.Texture2D.MipLevels = td.MipLevels - skip;
+                            if (td.ArraySize > 1) {
+                                srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                                srvd.Texture2DArray.MostDetailedMip = skip;
+                                srvd.Texture2DArray.MipLevels = td.MipLevels - skip;
+                                srvd.Texture2DArray.FirstArraySlice = 0;
+                                srvd.Texture2DArray.ArraySize = td.ArraySize;
+                            } else {
+                                srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                                srvd.Texture2D.MostDetailedMip = skip;
+                                srvd.Texture2D.MipLevels = td.MipLevels - skip;
+                            }
                             a2 = reinterpret_cast<uint64_t>(&srvd);
-                            if (++srv_cap_hits == 1 || srv_cap_hits % 500 == 0)
-                                w64_log("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips, default)",
-                                        low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
+                            if (++srv_cap_hits == 1 || srv_cap_hits == 100 || srv_cap_hits % 500 == 0)
+                                w64_log_error("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips, default arr=%u)",
+                                              low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels, td.ArraySize);
                         } else if (a2) {
                             srvd = *reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC*>(a2);
                             if (srvd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
@@ -459,9 +474,21 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                                         ? (srvd.Texture2D.MipLevels - delta) : 1u;
                                 }
                                 a2 = reinterpret_cast<uint64_t>(&srvd);
-                                if (++srv_cap_hits == 1 || srv_cap_hits % 500 == 0)
-                                    w64_log("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips)",
-                                            low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
+                                if (++srv_cap_hits == 1 || srv_cap_hits == 100 || srv_cap_hits % 500 == 0)
+                                    w64_log_error("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips, 2D)",
+                                                  low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
+                            } else if (srvd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY &&
+                                       srvd.Texture2DArray.MostDetailedMip < skip) {
+                                UINT delta = skip - srvd.Texture2DArray.MostDetailedMip;
+                                srvd.Texture2DArray.MostDetailedMip = skip;
+                                if (srvd.Texture2DArray.MipLevels != (UINT)-1) {
+                                    srvd.Texture2DArray.MipLevels = (srvd.Texture2DArray.MipLevels > delta)
+                                        ? (srvd.Texture2DArray.MipLevels - delta) : 1u;
+                                }
+                                a2 = reinterpret_cast<uint64_t>(&srvd);
+                                if (++srv_cap_hits == 1 || srv_cap_hits == 100 || srv_cap_hits % 500 == 0)
+                                    w64_log_error("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips, 2DArray)",
+                                                  low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
                             }
                         }
                     }
@@ -577,6 +604,8 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
             { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
             { vidx(&ID3D11Device::CreateShaderResourceView), NK_SRV },
         };
+        if ((k = probe<ID3D11Device5>(self, fn, dev, 5))) return k;
+        if ((k = probe<ID3D11Device1>(self, fn, dev, 5))) return k;
         if ((k = probe<ID3D11Device>(self, fn, dev, 5))) return k;
     }
     if (trace_on()) {

@@ -36,7 +36,9 @@ static char g_vk_gpu[128] = "unknown";
 static char g_vk_driver_key[160] = "system";
 
 extern "C" const char* sottrGetVulkanDriverSummary(void) { return g_vk_summary; }
+static int g_vk_has_bc = -1;
 extern "C" const char* sottrGetDetectedGpu(void) { return g_vk_gpu; }
+extern "C" int sottrHasVulkanBC(void) { return g_vk_has_bc; }
 extern "C" const char* sottrGetVulkanDriverKey(void) { return g_vk_driver_key; }
 
 /* custom-<import id>: an import lives in filesDir/drivers/drv_<time>/,
@@ -129,6 +131,7 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiV
             if (createInst(&ici, nullptr, &inst) == VK_SUCCESS && inst) {
                 auto enumDevs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
                 auto getProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties"));
+                auto getFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures"));
                 auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
                 uint32_t count = 1;
                 VkPhysicalDevice dev = VK_NULL_HANDLE;
@@ -138,6 +141,16 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiV
                     if (outVendorId) *outVendorId = props.vendorID;
                     if (outApiVersion) *outApiVersion = props.apiVersion;
                     name = props.deviceName;
+                    if (getFeats) {
+                        VkPhysicalDeviceFeatures feats{};
+                        getFeats(dev, &feats);
+                        g_vk_has_bc = feats.textureCompressionBC ? 1 : 0;
+                    }
+                    w64_log_error("[driver] sys-vk gpu='%s' vendor=0x%x api=%u.%u bc=%d",
+                                  props.deviceName, props.vendorID,
+                                  VK_API_VERSION_MAJOR(props.apiVersion),
+                                  VK_API_VERSION_MINOR(props.apiVersion),
+                                  g_vk_has_bc);
                 }
                 if (destroyInst) destroyInst(inst, nullptr);
             }

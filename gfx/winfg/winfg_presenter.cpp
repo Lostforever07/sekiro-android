@@ -1008,10 +1008,28 @@ bool record_upscale_or_blit(VkCommandBuffer cmd, VkImage src, VkImageView src_vi
       (upscale_mode() == 1 || s.inter_fb[inter_idx])) {
     VkExtent2D sw = work_extent();
     if (upscale_mode() == 1) {
+      static int cg_init = 0;
+      static float cg[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+      if (!cg_init) {
+        cg_init = 1;
+        const char* m = std::getenv("SOTTR_COLOR_GRADE");
+        if (!m || !*m || !std::strcmp(m, "sekiro_cc")) {
+          // Sekiro Colour Correction (LevelsPlus + Vibrance)
+          cg[0] = 0.047f; cg[1] = 0.960f; cg[2] = 1.02f; cg[3] = 0.24f;
+          WLOG("color-grade=sekiro_cc (LevelsPlus 12..245 g=1.02 Vibrance=+0.24)");
+        } else if (!std::strcmp(m, "vivid")) {
+          cg[0] = 0.063f; cg[1] = 0.945f; cg[2] = 1.05f; cg[3] = 0.38f;
+          WLOG("color-grade=vivid (LevelsPlus 16..241 g=1.05 Vibrance=+0.38)");
+        } else {
+          WLOG("color-grade=off (original)");
+        }
+      }
       float pc[16] = {1.0f / float(sw.width), 1.0f / float(sw.height),
                       float(sw.width), float(sw.height),
                       float(g.extent.width), float(g.extent.height),
-                      sgsr_sharpness(), 0};
+                      sgsr_sharpness(), 0.0f,
+                      cg[0], cg[1], cg[2], cg[3],
+                      0.0f, 0.0f, 0.0f, 0.0f};
       record_up_pass(cmd, g.up_pipe_sgsr, g.up_rp_dst, fb, s.sets[set_base],
                      src_view, pc);
     } else {
