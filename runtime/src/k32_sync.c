@@ -12,6 +12,10 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -1525,10 +1529,44 @@ static void fls_run_callbacks(CPU *c)
 #define W64_MAX_WORKER_TIDS 32
 static _Atomic int32_t  g_worker_tids[W64_MAX_WORKER_TIDS];
 static _Atomic uint32_t g_worker_tids_gen;
+static _Atomic int32_t  g_render_tid = 0;
+static _Atomic uint64_t g_prime_mask = 0;
+
+static int w64_sched_opt_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("W64_SCHED_OPT");
+        v = (!e || e[0] != '0') ? 1 : 0;
+    }
+    return v;
+}
+
+void w64_set_render_info(int32_t tid, unsigned long prime_mask)
+{
+    atomic_store_explicit(&g_render_tid, tid, memory_order_release);
+    atomic_store_explicit(&g_prime_mask, (uint64_t)prime_mask, memory_order_release);
+}
 
 static void worker_tid_add(int32_t tid)
 {
     if (tid <= 0) return;
+#ifdef __ANDROID__
+    if (w64_sched_opt_on()) {
+        prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+        uint64_t pm = atomic_load_explicit(&g_prime_mask, memory_order_acquire);
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (pm && ncpu >= 4 && ncpu <= 64) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            int cnt = 0;
+            for (long c = 0; c < ncpu; c++) {
+                if (!(pm & (1ull << c))) { CPU_SET((int)c, &set); cnt++; }
+            }
+            if (cnt >= 2) sched_setaffinity(0, sizeof(set), &set);
+        }
+    }
+#endif
     for (int i = 0; i < W64_MAX_WORKER_TIDS; i++) {
         int32_t expected = 0;
         if (atomic_compare_exchange_strong_explicit(
@@ -1929,6 +1967,20 @@ static void w64_yield_backoff(void)
 {
     static _Thread_local uint64_t tl_last_ns = 0;
     static _Thread_local int tl_streak = 0;
+#ifdef __ANDROID__
+    if (w64_sched_opt_on()) {
+        int32_t rtid = atomic_load_explicit(&g_render_tid, memory_order_relaxed);
+        if (rtid > 0) {
+            static _Thread_local int32_t tl_tid = 0;
+            if (!tl_tid) tl_tid = (int32_t)syscall(SYS_gettid);
+            if (tl_tid == rtid) {
+                /* Perf #69: never sleep 100-300 us on the active render thread (SDLThread). */
+                sched_yield();
+                return;
+            }
+        }
+    }
+#endif
     uint64_t now = w64_now_ns();
     if (now - tl_last_ns < 2000000ull) {
         if (tl_streak < 32) tl_streak++;

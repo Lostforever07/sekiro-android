@@ -21,6 +21,8 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <cerrno>
 #endif
 
 #include <d3d11_4.h>
@@ -44,6 +46,7 @@ void w64_sem_release(uint64_t h);
 int w64_native_image(uint64_t va);   // runtime/src/native_call.c: game library + DXVK libraries
 extern uint64_t w64_image_base, w64_image_size;
 uint32_t w64_get_worker_tids(int32_t* out, uint32_t cap, uint32_t* out_gen);
+void w64_set_render_info(int32_t tid, unsigned long prime_mask);
 int w64_get_vregs(uint64_t* bases, uint64_t* sizes, int max_n);
 }
 
@@ -1204,9 +1207,94 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                         if (big_mask) sched_setaffinity(0, sizeof(set), &set);
                     }
                 }
-                w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx",
-                              tid, adpf_sess ? "ok" : "null", big_mask);
+                w64_set_render_info(tid, big_mask);
+                const char* e_so = getenv("W64_SCHED_OPT");
+                int sched_opt = (!e_so || e_so[0] != '0') ? 1 : 0;
+                int r_nice = 0;
+                if (sched_opt) {
+                    setpriority(PRIO_PROCESS, (id_t)tid, -8);
+                    errno = 0;
+                    r_nice = getpriority(PRIO_PROCESS, (id_t)tid);
+                }
+                w64_log_error("[perf] render-tid=%d adpf=%s big-mask=0x%lx nice=%d sched-opt=%d",
+                              tid, adpf_sess ? "ok" : "null", big_mask, r_nice, sched_opt);
                 w64_prof_start_render_tid(tid);
+            }
+            /* Perf #69: isolate dxvk-shader*, dxvk-cs, and early guest workers off the prime core
+             * so SDLThread (pinned to big_mask) is never preempted by shader compilation or workers. */
+            {
+                static uint64_t iso_frame = 0;
+                static int32_t iso_tids[64];
+                static int iso_cnt = 0;
+                static int sched_opt_cached = -1;
+                if (sched_opt_cached < 0) {
+                    const char* e_so = getenv("W64_SCHED_OPT");
+                    sched_opt_cached = (!e_so || e_so[0] != '0') ? 1 : 0;
+                }
+                if (sched_opt_cached && render_tid > 0 && (iso_frame == 0 || (iso_frame % 150) == 0)) {
+                    long ncpu_i = sysconf(_SC_NPROCESSORS_ONLN);
+                    cpu_set_t cur_set;
+                    CPU_ZERO(&cur_set);
+                    if (ncpu_i >= 4 && ncpu_i <= 64 && sched_getaffinity(render_tid, sizeof(cur_set), &cur_set) == 0) {
+                        unsigned long rmask = 0;
+                        int rcnt = 0;
+                        for (long c = 0; c < ncpu_i; c++) {
+                            if (CPU_ISSET((int)c, &cur_set)) { rmask |= (1UL << c); rcnt++; }
+                        }
+                        if (rcnt >= 1 && rcnt <= 2) {
+                            cpu_set_t non_prime;
+                            CPU_ZERO(&non_prime);
+                            unsigned long np_mask = 0;
+                            int np_cnt = 0;
+                            for (long c = 0; c < ncpu_i; c++) {
+                                if (!(rmask & (1UL << c))) {
+                                    CPU_SET((int)c, &non_prime);
+                                    np_mask |= (1UL << c);
+                                    np_cnt++;
+                                }
+                            }
+                            if (np_cnt >= 2) {
+                                DIR* td = opendir("/proc/self/task");
+                                if (td) {
+                                    struct dirent* de;
+                                    while ((de = readdir(td)) != nullptr) {
+                                        int32_t t = atoi(de->d_name);
+                                        if (t <= 0 || t == render_tid) continue;
+                                        bool seen = false;
+                                        for (int k = 0; k < iso_cnt; k++) if (iso_tids[k] == t) { seen = true; break; }
+                                        if (seen) continue;
+                                        char cp[64], comm[32] = {0};
+                                        snprintf(cp, sizeof(cp), "/proc/self/task/%d/comm", t);
+                                        FILE* cf = fopen(cp, "r");
+                                        if (!cf) continue;
+                                        if (fgets(comm, sizeof(comm), cf)) {
+                                            size_t l = strlen(comm);
+                                            while (l > 0 && (comm[l - 1] == '
+' || comm[l - 1] == '
+')) comm[--l] = 0;
+                                        }
+                                        fclose(cf);
+                                        int is_shader = (strncmp(comm, "dxvk-shader", 11) == 0);
+                                        int is_cs = (strncmp(comm, "dxvk-cs", 7) == 0 || strncmp(comm, "dxvk-submit", 11) == 0);
+                                        int is_guest = (comm[0] == 'g' && comm[1] == '_');
+                                        if (is_shader || is_cs || is_guest) {
+                                            sched_setaffinity(t, sizeof(non_prime), &non_prime);
+                                            int target_nice = is_shader ? 10 : (is_cs ? -2 : 0);
+                                            if (is_shader || is_cs) setpriority(PRIO_PROCESS, (id_t)t, target_nice);
+                                            if (iso_cnt < 64) iso_tids[iso_cnt++] = t;
+                                            if (is_shader || is_cs) {
+                                                w64_log_error("[perf69] isolated %s tid=%d mask=0x%lx nice=%d",
+                                                              comm, t, np_mask, target_nice);
+                                            }
+                                        }
+                                    }
+                                    closedir(td);
+                                }
+                            }
+                        }
+                    }
+                }
+                iso_frame++;
             }
             /* Perf #48: keep active guest worker TIDs registered in ADPF session so DVFS
              * boosts Sekiro worker cores alongside the render thread (closes wall - thr-cpu gap). */
