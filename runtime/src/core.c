@@ -366,6 +366,15 @@ static uint8_t is_leaf_no_xmm_import(const char *name)
         "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery",
         "InterlockedIncrement", "InterlockedDecrement",
         "InterlockedExchange", "InterlockedCompareExchange", "InterlockedExchangeAdd",
+        /* Perf #68: pure-integer CRT string/memory/allocator leaf imports (zero XMM/callback use). */
+        "strlen", "wcslen", "strnlen", "wcsnlen",
+        "strcmp", "strncmp", "wcscmp", "wcsncmp",
+        "strcpy", "strncpy", "strcpy_s", "strncpy_s",
+        "wcscpy", "wcsncpy", "wcscpy_s", "wcsncpy_s",
+        "strcat", "strcat_s", "wcscat", "wcscat_s",
+        "strchr", "strrchr", "wcschr", "wcsrchr", "strstr", "wcsstr",
+        "memcpy", "memmove", "memset", "memcmp", "memchr",
+        "malloc", "calloc", "realloc", "free", "_msize", "_aligned_malloc", "_aligned_free",
     };
     for (size_t k = 0; k < sizeof(k_leaf) / sizeof(k_leaf[0]); k++)
         if (strcmp(name, k_leaf[k]) == 0) return 1;

@@ -1056,10 +1056,20 @@ impl MappedPe {
                 set.insert(t);
             }
         }
-        // Perf #67: seed verified unharvested Sekiro gameplay targets observed in device logs.
+        // Perf #67 + #68: seed all 54 verified unharvested Sekiro gameplay targets from device logs.
         if self.base == 0x14000_0000 {
             const SEKIRO_EXTRA_SEEDS: &[u64] = &[
-                0x14137d94d, 0x1413d4b67, 0x141457b22, 0x141457dc1, 0x14145aaee,
+                0x140ffb4c5, 0x1410153ca, 0x14137d94d, 0x1413d4b67, 0x1413fb882,
+                0x1413fb8ff, 0x1413fba3b, 0x14141ff39, 0x141420353, 0x141420379,
+                0x14142986d, 0x14142ac3d, 0x14142ec4c, 0x14142f100, 0x14142f116,
+                0x14142f4b5, 0x141431ccc, 0x141432a7e, 0x141434f07, 0x14143a6e0,
+                0x14143bc8e, 0x1414443ef, 0x14144457c, 0x14144484b, 0x141445762,
+                0x141445c9e, 0x141445d42, 0x14144ad3d, 0x14144af47, 0x14144afab,
+                0x14144b03a, 0x14144b0d2, 0x14144b12a, 0x14144b20f, 0x14144b2a7,
+                0x14144b476, 0x14144bc1a, 0x14144beea, 0x14144d11e, 0x141457b22,
+                0x141457dc1, 0x14145aaee, 0x14145c79c, 0x14145d0c3, 0x14145d64c,
+                0x14145d7e6, 0x14145da26, 0x1414716a2, 0x141471752, 0x1414718a2,
+                0x141485783, 0x141487bfc, 0x142927e58, 0x1429287fd,
             ];
             for &t in SEKIRO_EXTRA_SEEDS {
                 if self.valid_leaf_entry(t) {
@@ -1381,7 +1391,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
             0x141046d10,
         ];
         for ins in instructions.values() {
-            if inline_leaves.len() >= 24 {
+            if inline_leaves.len() >= 16 {
                 break;
             }
             if ins.mnemonic() != Mnemonic::Call
@@ -1402,9 +1412,9 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                 continue;
             }
             let mut leaf_pc = t;
-            let mut body: Vec<Instruction> = Vec::with_capacity(18);
+            let mut body: Vec<Instruction> = Vec::with_capacity(10);
             let mut ok = false;
-            for _ in 0..19 {
+            for _ in 0..11 {
                 let Some(lbytes) = pe.slice_from(leaf_pc, 15) else { break };
                 let mut ldec = Decoder::with_ip(64, lbytes, leaf_pc, DecoderOptions::NONE);
                 let lins = ldec.decode();

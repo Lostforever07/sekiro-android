@@ -973,7 +973,7 @@ pub unsafe extern "C" fn w64_jit_init(
                 }
             }
             if installed > 0 {
-                eprintln!("[perf60] installed {}/{} native ARM64 CRT/Math HLE hooks (cache=v26)", installed, extra_hle.len());
+                eprintln!("[perf60] installed {}/{} native ARM64 CRT/Math HLE hooks (cache=v27)", installed, extra_hle.len());
             }
         }
         let off_gx_ssr1 = 0x142680usize;

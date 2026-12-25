@@ -35,7 +35,7 @@ extern "C" {
 extern char w64_userdir[1024];
 void w64_log(const char* fmt, ...);
 void w64_log_error(const char* fmt, ...);
-void w64_cb_register(uint64_t ptr, uint32_t byte_width);
+void w64_srv_register(uint64_t srv, int is_static);
 void* hp_wsi_host_open(uint32_t w, uint32_t h);
 void* hp_wsi_window_handle(void);
 void hp_wsi_present_begin(void);
@@ -411,7 +411,6 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 w64_log("[res] %s %ux%u mips %u arr %u fmt %u ms %u bind %#x misc %#x: %lld KB", rk_name[k], d->Width, d->Height, d->MipLevels,
                         d->ArraySize, unsigned(d->Format), d->SampleDesc.Count, d->BindFlags, d->MiscFlags, (long long)(b >> 10));
             res_track(a[3], k, b);
-            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
         }
         return r;
     }
@@ -497,14 +496,40 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 }
             }
         }
-        return reinterpret_cast<NFn>(fn)(a[0], a[1], a2, a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+        uint64_t r = reinterpret_cast<NFn>(fn)(a[0], a[1], a2, a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+        if (uint32_t(r) == 0 && a[3]) {
+            void* srv = *reinterpret_cast<void* const*>(a[3]);
+            if (srv) {
+                int is_static = 0;
+                if (a[1]) {
+                    auto* res = reinterpret_cast<ID3D11Resource*>(a[1]);
+                    D3D11_RESOURCE_DIMENSION rtype = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+                    res->GetType(&rtype);
+                    const UINT kWr = D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS;
+                    if (rtype == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                        D3D11_TEXTURE2D_DESC td;
+                        reinterpret_cast<ID3D11Texture2D*>(res)->GetDesc(&td);
+                        is_static = ((td.BindFlags & kWr) == 0 && td.Usage != D3D11_USAGE_STAGING) ? 1 : 0;
+                    } else if (rtype == D3D11_RESOURCE_DIMENSION_TEXTURE1D) {
+                        D3D11_TEXTURE1D_DESC td;
+                        reinterpret_cast<ID3D11Texture1D*>(res)->GetDesc(&td);
+                        is_static = ((td.BindFlags & kWr) == 0 && td.Usage != D3D11_USAGE_STAGING) ? 1 : 0;
+                    } else if (rtype == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
+                        D3D11_TEXTURE3D_DESC td;
+                        reinterpret_cast<ID3D11Texture3D*>(res)->GetDesc(&td);
+                        is_static = ((td.BindFlags & kWr) == 0 && td.Usage != D3D11_USAGE_STAGING) ? 1 : 0;
+                    }
+                }
+                w64_srv_register(reinterpret_cast<uint64_t>(srv), is_static);
+            }
+        }
+        return r;
     }
     case NK_TEX1D: {
         auto* d = reinterpret_cast<const D3D11_TEXTURE1D_DESC*>(a[1]);
         uint64_t r = call();
         if (uint32_t(r) == 0 && d) {
             res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false), tex_bytes(d->Width, 1, 1, d->MipLevels, d->ArraySize, d->Format));
-            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
         }
         return r;
     }
@@ -513,7 +538,6 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
         uint64_t r = call();
         if (uint32_t(r) == 0 && d) {
             res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, true), tex_bytes(d->Width, d->Height, d->Depth, d->MipLevels, 1, d->Format));
-            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
         }
         return r;
     }
@@ -525,15 +549,6 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                   : (d->BindFlags & D3D11_BIND_INDEX_BUFFER) ? RK_IB : (d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? RK_CB
                   : (d->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || (d->BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? RK_SBUF : RK_BUF;
             res_track(a[3], k, d->ByteWidth);
-            if (a[3]) {
-                void* p = *reinterpret_cast<void* const*>(a[3]);
-                if (p) {
-                    uint32_t cb_bw = ((d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
-                                      d->Usage == D3D11_USAGE_DEFAULT &&
-                                      d->ByteWidth > 0 && d->ByteWidth <= 65536u) ? d->ByteWidth : 0u;
-                    w64_cb_register(reinterpret_cast<uint64_t>(p), cb_bw);
-                }
-            }
         }
         return r;
     }
@@ -615,15 +630,22 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
+    {
+        static const Slot srv_slot[] = {
+            { vidx(&ID3D11Device::CreateShaderResourceView), NK_SRV },
+        };
+        if ((k = probe<ID3D11Device5>(self, fn, srv_slot, 1))) return k;
+        if ((k = probe<ID3D11Device1>(self, fn, srv_slot, 1))) return k;
+        if ((k = probe<ID3D11Device>(self, fn, srv_slot, 1))) return k;
+    }
     if (getenv("HP_TEXLOG") || getenv("HP_RESLOG") || (getenv("W64_LOW_TEX") && atoi(getenv("W64_LOW_TEX")) >= 16)) {
         static const Slot dev[] = {
             { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D }, { vidx(&ID3D11Device::CreateTexture1D), NK_TEX1D },
             { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
-            { vidx(&ID3D11Device::CreateShaderResourceView), NK_SRV },
         };
-        if ((k = probe<ID3D11Device5>(self, fn, dev, 5))) return k;
-        if ((k = probe<ID3D11Device1>(self, fn, dev, 5))) return k;
-        if ((k = probe<ID3D11Device>(self, fn, dev, 5))) return k;
+        if ((k = probe<ID3D11Device5>(self, fn, dev, 4))) return k;
+        if ((k = probe<ID3D11Device1>(self, fn, dev, 4))) return k;
+        if ((k = probe<ID3D11Device>(self, fn, dev, 4))) return k;
     }
     if (trace_on()) {
         static const Slot tr[] = {

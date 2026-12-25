@@ -321,113 +321,72 @@ static inline void w64_sc_flush_stats(d3d_sc_t *sc)
 }
 
 
-/* Perf #67: Lock-free constant-buffer content-hash dedup for UpdateSubresource/UpdateSubresource1.
- * Only tracks D3D11_USAGE_DEFAULT D3D11_BIND_CONSTANT_BUFFER (<=64KB) registered via CreateBuffer,
- * only deduplicates whole-resource uploads (pDstBox==NULL && DstSubresource==0) on the immediate
- * context, and invalidates on CreateBuffer/Texture pointer reuse, Map, CopyResource, Discard,
- * ClearState, and ExecuteCommandList. Killswitch: W64_DEDUP_UPDSUB=0. */
-#define W64_CB_TAB_SIZE 4096u
-#define W64_CB_TAB_MASK (W64_CB_TAB_SIZE - 1u)
-typedef struct {
-    _Atomic uint64_t key;
-    _Atomic uint32_t byte_width;
-    _Atomic uint32_t gen;
-    uint64_t h1;
-    uint64_t h2;
-} w64_cb_entry_t;
-static w64_cb_entry_t g_cb_tab[W64_CB_TAB_SIZE];
-static _Atomic uint32_t g_cb_gen __attribute__((aligned(64))) = 1;
-static _Atomic uint64_t g_upd_hits __attribute__((aligned(64))) = 0;
-static _Atomic uint64_t g_upd_total = 0;
-static int g_upd_dedup = -1;
+/* Perf #68: Smart OMRT/UAV SRV invalidation.
+ * Tracks static read-only texture SRVs (no RTV/DSV/UAV bind flags, non-STAGING) at
+ * CreateShaderResourceView time. Per D3D11 spec, binding an RTV/DSV/UAV can NEVER auto-unbind
+ * a read-only texture SRV, so keeping those slots warm in the state cache eliminates redundant
+ * PSSetShaderResources/VSSetShaderResources/DSSetShaderResources re-binds after OMRT switches.
+ * Hash collisions fail-safe to non-static (conservative invalidation). Killswitch: W64_SMART_OMRT=0. */
+#define W64_SRV_TAB_SIZE 16384u
+#define W64_SRV_TAB_MASK (W64_SRV_TAB_SIZE - 1u)
+static _Atomic uint64_t g_srv_static_tab[W64_SRV_TAB_SIZE];
+static _Atomic uint64_t g_omrt_kept __attribute__((aligned(64))) = 0;
+static _Atomic uint64_t g_omrt_inval = 0;
+static int g_smart_omrt = -1;
 
-static inline int w64_upd_dedup_on(void)
+static inline int w64_smart_omrt_on(void)
 {
-    if (__builtin_expect(g_upd_dedup < 0, 0)) {
-        const char *e = getenv("W64_DEDUP_UPDSUB");
-        g_upd_dedup = (!e || e[0] != '0') ? 1 : 0;
+    if (__builtin_expect(g_smart_omrt < 0, 0)) {
+        const char *e = getenv("W64_SMART_OMRT");
+        g_smart_omrt = (!e || e[0] != '0') ? 1 : 0;
     }
-    return g_upd_dedup;
+    return g_smart_omrt;
 }
 
-static inline uint32_t w64_cb_slot(uint64_t ptr)
+static inline uint32_t w64_srv_slot(uint64_t ptr)
 {
-    return (uint32_t)((ptr >> 4) ^ (ptr >> 16)) & W64_CB_TAB_MASK;
+    return (uint32_t)((ptr >> 4) ^ (ptr >> 18)) & W64_SRV_TAB_MASK;
 }
 
-void w64_cb_register(uint64_t ptr, uint32_t byte_width)
+void w64_srv_register(uint64_t srv, int is_static)
 {
-    if (!ptr) return;
-    w64_cb_entry_t *e = &g_cb_tab[w64_cb_slot(ptr)];
-    atomic_store_explicit(&e->gen, 0u, memory_order_release);
-    atomic_store_explicit(&e->byte_width, 0u, memory_order_release);
-    atomic_store_explicit(&e->key, ptr, memory_order_release);
-    if (byte_width > 0 && byte_width <= 65536u) {
-        atomic_store_explicit(&e->byte_width, byte_width, memory_order_release);
-    }
-}
-
-static inline void w64_cb_inval_res(uint64_t res)
-{
-    if (!res) return;
-    w64_cb_entry_t *e = &g_cb_tab[w64_cb_slot(res)];
-    if (atomic_load_explicit(&e->key, memory_order_relaxed) == res) {
-        atomic_store_explicit(&e->gen, 0u, memory_order_relaxed);
-    }
-}
-
-static inline void w64_cb_inval_all(void)
-{
-    uint32_t g = atomic_fetch_add_explicit(&g_cb_gen, 1u, memory_order_relaxed) + 1u;
-    if (__builtin_expect(g == 0u, 0)) {
-        atomic_store_explicit(&g_cb_gen, 1u, memory_order_relaxed);
-    }
-}
-
-static inline int w64_upd_sub_skip(uint64_t ctx, uint64_t res, uint32_t sub, uint64_t box, const uint8_t *src)
-{
-    if (!w64_upd_dedup_on() || !res) return 0;
-    uint64_t imm = (uint64_t)(uintptr_t)atomic_load_explicit(&g_d3d11_imm_ctx, memory_order_relaxed);
-    if (ctx != imm) return 0;
-    w64_cb_entry_t *e = &g_cb_tab[w64_cb_slot(res)];
-    if (sub != 0u || box != 0ull || !src) {
-        if (atomic_load_explicit(&e->key, memory_order_relaxed) == res) {
-            atomic_store_explicit(&e->gen, 0u, memory_order_relaxed);
+    if (!srv) return;
+    uint32_t idx = w64_srv_slot(srv);
+    if (is_static) {
+        atomic_store_explicit(&g_srv_static_tab[idx], srv, memory_order_release);
+    } else {
+        uint64_t cur = atomic_load_explicit(&g_srv_static_tab[idx], memory_order_relaxed);
+        if (cur == srv) {
+            atomic_store_explicit(&g_srv_static_tab[idx], 0ull, memory_order_release);
         }
-        return 0;
     }
-    uint32_t bw = atomic_load_explicit(&e->byte_width, memory_order_acquire);
-    if (bw == 0u || bw > 65536u || atomic_load_explicit(&e->key, memory_order_acquire) != res) {
-        return 0;
+}
+
+static inline int w64_srv_is_static(uint64_t srv)
+{
+    return atomic_load_explicit(&g_srv_static_tab[w64_srv_slot(srv)], memory_order_acquire) == srv;
+}
+
+static inline void w64_sc_inval_rt_alias(uint64_t *arr, uint32_t n)
+{
+    if (!w64_smart_omrt_on()) {
+        w64_sc_inval_nonnull(arr, n);
+        return;
     }
-    uint64_t h1 = 0xcbf29ce484222325ull;
-    uint64_t h2 = 0x9e3779b97f4a7c15ull ^ (uint64_t)bw;
-    uint32_t i = 0;
-    for (; i + 8u <= bw; i += 8u) {
-        uint64_t w;
-        memcpy(&w, src + i, 8);
-        h1 = (h1 ^ w) * 0x100000001b3ull;
-        h2 = ((h2 ^ (w + 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull);
-        h2 ^= (h2 >> 31);
+    uint64_t kept = 0, inv = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t v = arr[i];
+        if (v != 0 && v != ~0ull) {
+            if (w64_srv_is_static(v)) {
+                kept++;
+            } else {
+                arr[i] = ~0ull;
+                inv++;
+            }
+        }
     }
-    if (i < bw) {
-        uint64_t tail = 0;
-        memcpy(&tail, src + i, bw - i);
-        h1 = (h1 ^ tail) * 0x100000001b3ull;
-        h2 = (h2 ^ tail) * 0x94d049bb133111ebull;
-    }
-    atomic_fetch_add_explicit(&g_upd_total, 1u, memory_order_relaxed);
-    uint32_t cur_gen = atomic_load_explicit(&g_cb_gen, memory_order_relaxed);
-    if (atomic_load_explicit(&e->gen, memory_order_acquire) == cur_gen &&
-        e->h1 == h1 && e->h2 == h2 &&
-        atomic_load_explicit(&e->key, memory_order_acquire) == res) {
-        atomic_fetch_add_explicit(&g_upd_hits, 1u, memory_order_relaxed);
-        return 1;
-    }
-    e->h1 = h1;
-    e->h2 = h2;
-    atomic_store_explicit(&e->gen, cur_gen, memory_order_release);
-    return 0;
+    if (kept) atomic_fetch_add_explicit(&g_omrt_kept, kept, memory_order_relaxed);
+    if (inv)  atomic_fetch_add_explicit(&g_omrt_inval, inv, memory_order_relaxed);
 }
 
 void w64_native_set_imm_ctx(void *ctx)
@@ -590,7 +549,6 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
     if (__builtin_expect(a0 != 0, 1)) {
         if (__builtin_expect(kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL, 0)) {
             sc->valid = 0;
-            w64_cb_inval_all();
             *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
             return 1;
         }
@@ -849,12 +807,12 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
                 sc->om_cnt = ~0u;
             }
             /* D3D11 hazard rule: binding RTV/DSV auto-unbinds aliasing non-NULL SRVs (NULL slots stay NULL). */
-            w64_sc_inval_nonnull(sc->ps_srv, 32);
-            w64_sc_inval_nonnull(sc->vs_srv, 16);
-            w64_sc_inval_nonnull(sc->cs_srv, 16);
-            w64_sc_inval_nonnull(sc->gs_srv, 16);
-            w64_sc_inval_nonnull(sc->hs_srv, 16);
-            w64_sc_inval_nonnull(sc->ds_srv, 16);
+            w64_sc_inval_rt_alias(sc->ps_srv, 32);
+            w64_sc_inval_rt_alias(sc->vs_srv, 16);
+            w64_sc_inval_rt_alias(sc->cs_srv, 16);
+            w64_sc_inval_rt_alias(sc->gs_srv, 16);
+            w64_sc_inval_rt_alias(sc->hs_srv, 16);
+            w64_sc_inval_rt_alias(sc->ds_srv, 16);
             sc->ds_srv_mask = 0;
             sc->hs_srv_mask = 0;
             break;
@@ -950,11 +908,12 @@ void w64_prof_dump_and_reset(void)
         w64_log_error("[perf53] d3d11-state-skip hits=%llu/%llu (%.1f%%)",
                       (unsigned long long)sh, (unsigned long long)st, 100.0 * (double)sh / (double)st);
     }
-    uint64_t uh = atomic_exchange_explicit(&g_upd_hits, 0, memory_order_relaxed);
-    uint64_t ut = atomic_exchange_explicit(&g_upd_total, 0, memory_order_relaxed);
-    if (ut > 0) {
-        w64_log_error("[perf67] updsub-dedup hits=%llu/%llu (%.1f%%)",
-                      (unsigned long long)uh, (unsigned long long)ut, 100.0 * (double)uh / (double)ut);
+    uint64_t ok_kept = atomic_exchange_explicit(&g_omrt_kept, 0, memory_order_relaxed);
+    uint64_t ok_inv = atomic_exchange_explicit(&g_omrt_inval, 0, memory_order_relaxed);
+    if (ok_kept + ok_inv > 0) {
+        w64_log_error("[perf68] smart-omrt kept=%llu/%llu (%.1f%%)",
+                      (unsigned long long)ok_kept, (unsigned long long)(ok_kept + ok_inv),
+                      100.0 * (double)ok_kept / (double)(ok_kept + ok_inv));
     }
     uint64_t cnts[NK_COUNT_MAX];
     uint64_t sum = 0;
@@ -1005,7 +964,6 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         }
     }
     if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
-        if (__builtin_expect(kind == NK_COPY_RES || kind == NK_DISCARD, 0)) w64_cb_inval_res(r[2]);
         t_nc.sc.miss[kind]++;
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
         r[4] += 8;
@@ -1032,17 +990,7 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             return 1;
         }
         uint64_t sp = r[4];
-        if (kind == NK_UPD_SUB || kind == NK_UPD_SUB1) {
-            if (w64_upd_sub_skip(r[1], r[2], (uint32_t)r[8], r[9], (const uint8_t *)(uintptr_t)rd64(sp + 0x28))) {
-                t_nc.sc.hits++;
-                t_nc.sc.total++;
-                r[0] = 0;
-                r[4] = sp + 8;
-                return 1;
-            }
-        } else if (kind == NK_MAP) {
-            w64_cb_inval_res(r[2]);
-        } else if (kind == NK_STATE_VB) {
+        if (kind == NK_STATE_VB) {
             if (w64_sc_check_vb(&t_nc.sc, r[1], (uint32_t)r[2], (uint32_t)r[8],
                                 (const uint64_t *)(uintptr_t)r[9],
                                 (const uint32_t *)(uintptr_t)rd64(sp + 0x28),
@@ -1070,21 +1018,21 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         } else if (t_nc.sc.valid && t_nc.sc.ctx == r[1]) {
             if (kind == NK_STATE_OMRT_UAV) {
                 t_nc.sc.om_cnt = ~0u;
-                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
-                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_rt_alias(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ds_srv, 16);
                 t_nc.sc.ds_srv_mask = 0;
                 t_nc.sc.hs_srv_mask = 0;
             } else if (kind == NK_STATE_CSUAV) {
-                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
-                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_rt_alias(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ds_srv, 16);
                 t_nc.sc.ds_srv_mask = 0;
                 t_nc.sc.hs_srv_mask = 0;
             }
@@ -1112,7 +1060,6 @@ void w64_native_call(CPU *c, uint64_t fn)
 {
     int kind = kind_of(c, fn);
     if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
-        if (__builtin_expect(kind == NK_COPY_RES || kind == NK_DISCARD, 0)) w64_cb_inval_res(c->rdx);
         t_nc.sc.miss[kind]++;
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
         c->rsp += 8;
@@ -1139,17 +1086,7 @@ void w64_native_call(CPU *c, uint64_t fn)
             return;
         }
         uint64_t sp = c->rsp;
-        if (kind == NK_UPD_SUB || kind == NK_UPD_SUB1) {
-            if (w64_upd_sub_skip(c->rcx, c->rdx, (uint32_t)c->r8, c->r9, (const uint8_t *)(uintptr_t)rd64(sp + 0x28))) {
-                t_nc.sc.hits++;
-                t_nc.sc.total++;
-                c->rax = 0;
-                c->rsp = sp + 8;
-                return;
-            }
-        } else if (kind == NK_MAP) {
-            w64_cb_inval_res(c->rdx);
-        } else if (kind == NK_STATE_VB) {
+        if (kind == NK_STATE_VB) {
             if (w64_sc_check_vb(&t_nc.sc, c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8,
                                 (const uint64_t *)(uintptr_t)c->r9,
                                 (const uint32_t *)(uintptr_t)rd64(sp + 0x28),
@@ -1177,21 +1114,21 @@ void w64_native_call(CPU *c, uint64_t fn)
         } else if (t_nc.sc.valid && t_nc.sc.ctx == c->rcx) {
             if (kind == NK_STATE_OMRT_UAV) {
                 t_nc.sc.om_cnt = ~0u;
-                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
-                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_rt_alias(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ds_srv, 16);
                 t_nc.sc.ds_srv_mask = 0;
                 t_nc.sc.hs_srv_mask = 0;
             } else if (kind == NK_STATE_CSUAV) {
-                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
-                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
-                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_rt_alias(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_rt_alias(t_nc.sc.ds_srv, 16);
                 t_nc.sc.ds_srv_mask = 0;
                 t_nc.sc.hs_srv_mask = 0;
             }

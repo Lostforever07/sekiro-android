@@ -22,6 +22,7 @@
 #include <time.h>
 #include <sched.h>
 #include <stdio.h>
+#include <malloc.h>
 
 void *hp_wsi_set_window(ANativeWindow *window);
 int hp_wsi_has_window(void);
@@ -230,6 +231,9 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         hp_wsi_pause(1, 2000);
         hp_wsi_set_window(NULL);
         if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+#ifdef M_PURGE
+        mallopt(M_PURGE, 0);
+#endif
         w64_log("[android] paused (surface detached)");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         atomic_store(&g_backgrounded, 0);
