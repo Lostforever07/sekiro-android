@@ -1269,9 +1269,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                         if (!cf) continue;
                                         if (fgets(comm, sizeof(comm), cf)) {
                                             size_t l = strlen(comm);
-                                            while (l > 0 && (comm[l - 1] == '
-' || comm[l - 1] == '
-')) comm[--l] = 0;
+                                            while (l > 0 && (comm[l - 1] == '\n' || comm[l - 1] == '\r')) comm[--l] = 0;
                                         }
                                         fclose(cf);
                                         int is_shader = (strncmp(comm, "dxvk-shader", 11) == 0);
