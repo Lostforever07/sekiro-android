@@ -88,6 +88,231 @@ static void ci_resolve(char *p)
     snprintf(p, 1024, "%s", out);
 }
 
+/* ------------------------------------------------------------------ modloader-v1
+ * Native Sekiro loose-file mod loader (no dinput8.dll needed).
+ * Reads W64_MOD_DIRS (colon-separated list of absolute mod root dirs, highest
+ * priority first), builds a one-time O(1) hash table mapping lowercase relative
+ * paths (e.g. "parts/fc_m_0200.partsbnd.dcx") -> real host paths, and serves
+ * both the Sekiro archive hook (w64_mod_check_archive_path) and w64_host_path.
+ * Completely inactive (zero overhead) when W64_MOD_DIRS is unset or empty. */
+typedef struct {
+    char *rel;
+    char *host;
+    uint64_t hash;
+} mod_entry_t;
+
+static pthread_once_t g_mod_once = PTHREAD_ONCE_INIT;
+static mod_entry_t *g_mod_tab = NULL;
+static size_t g_mod_cap = 0;
+static size_t g_mod_len = 0;
+static int g_mod_dirs_cnt = 0;
+static uint32_t g_mod_hits = 0;
+
+static uint64_t mod_fnv1a_lower(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\\') ch = '/';
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+        h ^= ch;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+static void mod_tab_grow(void)
+{
+    size_t ncap = g_mod_cap ? g_mod_cap * 2 : 1024;
+    mod_entry_t *nt = (mod_entry_t *)calloc(ncap, sizeof(mod_entry_t));
+    if (!nt) return;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < g_mod_cap; i++) {
+        if (!g_mod_tab[i].rel) continue;
+        size_t idx = (size_t)g_mod_tab[i].hash & mask;
+        while (nt[idx].rel) idx = (idx + 1) & mask;
+        nt[idx] = g_mod_tab[i];
+    }
+    free(g_mod_tab);
+    g_mod_tab = nt;
+    g_mod_cap = ncap;
+}
+
+static void mod_tab_insert_if_absent(const char *rel_lower, const char *host_path)
+{
+    if (!rel_lower || !*rel_lower || !host_path || !*host_path) return;
+    if ((g_mod_len + 1) * 10 >= g_mod_cap * 7) mod_tab_grow();
+    if (!g_mod_tab || g_mod_cap == 0) return;
+    size_t rlen = strlen(rel_lower);
+    uint64_t h = mod_fnv1a_lower(rel_lower, rlen);
+    size_t mask = g_mod_cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (g_mod_tab[idx].rel) {
+        if (g_mod_tab[idx].hash == h && strcmp(g_mod_tab[idx].rel, rel_lower) == 0)
+            return; /* higher-priority mod already owns this path */
+        idx = (idx + 1) & mask;
+    }
+    g_mod_tab[idx].rel = strdup(rel_lower);
+    g_mod_tab[idx].host = strdup(host_path);
+    g_mod_tab[idx].hash = h;
+    g_mod_len++;
+}
+
+static const char *mod_tab_lookup(const char *rel, size_t rlen)
+{
+    if (!g_mod_tab || g_mod_len == 0 || !rel || rlen == 0) return NULL;
+    char norm[768];
+    if (rlen >= sizeof(norm)) return NULL;
+    for (size_t i = 0; i < rlen; i++) {
+        unsigned char ch = (unsigned char)rel[i];
+        if (ch == '\\') ch = '/';
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+        norm[i] = (char)ch;
+    }
+    norm[rlen] = 0;
+    uint64_t h = mod_fnv1a_lower(norm, rlen);
+    size_t mask = g_mod_cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (g_mod_tab[idx].rel) {
+        if (g_mod_tab[idx].hash == h && strcmp(g_mod_tab[idx].rel, norm) == 0)
+            return g_mod_tab[idx].host;
+        idx = (idx + 1) & mask;
+    }
+    return NULL;
+}
+
+static void mod_walk_dir(const char *root, const char *rel_prefix, int depth)
+{
+    if (depth > 16) return;
+    char dirp_path[1200];
+    if (rel_prefix && *rel_prefix)
+        snprintf(dirp_path, sizeof dirp_path, "%s/%s", root, rel_prefix);
+    else
+        snprintf(dirp_path, sizeof dirp_path, "%s", root);
+    DIR *d = opendir(dirp_path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' && (e->d_name[1] == 0 || (e->d_name[1] == '.' && e->d_name[2] == 0)))
+            continue;
+        if (depth == 0 && (strcmp(e->d_name, "mod_info.json") == 0 || strcmp(e->d_name, "modengine.ini") == 0))
+            continue;
+        char child_host[1400], child_rel[768];
+        snprintf(child_host, sizeof child_host, "%s/%s", dirp_path, e->d_name);
+        if (rel_prefix && *rel_prefix)
+            snprintf(child_rel, sizeof child_rel, "%s/%s", rel_prefix, e->d_name);
+        else
+            snprintf(child_rel, sizeof child_rel, "%s", e->d_name);
+        struct stat st;
+        if (stat(child_host, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            mod_walk_dir(root, child_rel, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            char low[768];
+            size_t n = strlen(child_rel);
+            if (n >= sizeof low) continue;
+            for (size_t i = 0; i < n; i++) {
+                unsigned char ch = (unsigned char)child_rel[i];
+                if (ch == '\\') ch = '/';
+                if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+                low[i] = (char)ch;
+            }
+            low[n] = 0;
+            mod_tab_insert_if_absent(low, child_host);
+        }
+    }
+    closedir(d);
+}
+
+static void w64_mod_init_impl(void)
+{
+    const char *dis = getenv("W64_MOD_DISABLE");
+    if (dis && atoi(dis) != 0) return;
+    const char *dirs = getenv("W64_MOD_DIRS");
+    if (!dirs || !*dirs) return;
+    char *copy = strdup(dirs);
+    if (!copy) return;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        if (!*tok) continue;
+        struct stat st;
+        if (stat(tok, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        g_mod_dirs_cnt++;
+        mod_walk_dir(tok, "", 0);
+    }
+    free(copy);
+    if (g_mod_dirs_cnt > 0) {
+        w64_log_error("[mod] modloader-v1 indexed %zu override file(s) across %d active mod(s)",
+                      g_mod_len, g_mod_dirs_cnt);
+    }
+}
+
+int w64_mod_count(void)
+{
+    pthread_once(&g_mod_once, w64_mod_init_impl);
+    return (int)g_mod_len;
+}
+
+static int w16_ascii_ieq_prefix(const uint16_t *s, uint64_t len, const char *pfx, size_t plen)
+{
+    if (len < plen) return 0;
+    for (size_t i = 0; i < plen; i++) {
+        uint16_t c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (uint16_t)(c + 32);
+        if (c != (uint16_t)(unsigned char)pfx[i]) return 0;
+    }
+    return 1;
+}
+
+int w64_mod_check_archive_path(uint16_t *str, uint64_t len, uint64_t cap)
+{
+    if (!str || cap <= 7 || len < 6) return 0;
+    if (w64_mod_count() <= 0) return 0;
+
+    size_t base = 0;
+    size_t overwrite_n = 0;
+    if (w16_ascii_ieq_prefix(str, len, "data", 4)) {
+        base = 6;
+        overwrite_n = 6;
+    } else if (len >= 10 && cap > 10 && w16_ascii_ieq_prefix(str, len, "gamedata", 8)) {
+        base = 9;
+        overwrite_n = 10;
+    } else if (len >= 10 && cap > 10 && w16_ascii_ieq_prefix(str, len, "game_", 5)) {
+        base = 10;
+        overwrite_n = 10;
+    } else {
+        return 0;
+    }
+
+    if (base >= len) return 0;
+    char rel[768];
+    size_t pos = 0;
+    size_t i = base;
+    while (i < len && (str[i] == '/' || str[i] == '\\')) i++;
+    for (; i < len && str[i] != 0; i++) {
+        if (pos + 1 >= sizeof(rel)) return 0;
+        uint16_t ch = str[i];
+        if (ch > 0x7f) return 0;
+        if (ch == '\\') ch = '/';
+        if (ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + 32);
+        rel[pos++] = (char)ch;
+    }
+    rel[pos] = 0;
+    if (pos == 0) return 0;
+
+    const char *hit = mod_tab_lookup(rel, pos);
+    if (!hit) return 0;
+
+    str[0] = (uint16_t)'.';
+    for (size_t k = 1; k < overwrite_n; k++) str[k] = (uint16_t)'/';
+
+    uint32_t n = __atomic_add_fetch(&g_mod_hits, 1, __ATOMIC_RELAXED);
+    if (n <= 30 || (n % 250) == 0) {
+        w64_log_error("[mod] override #%u: %s -> %s", n, rel, hit);
+    }
+    return 1;
+}
+
 void w64_host_path(const char *win, char *out, size_t cap)
 {
     char tmp[1024], norm[1024];
@@ -125,6 +350,18 @@ void w64_host_path(const char *win, char *out, size_t cap)
     }
     *w = 0;
     ci_resolve(tmp);
+    /* modloader-v1: O(1) override lookup for active mod files under game dir */
+    if (w64_gamedir[0] && w64_mod_count() > 0) {
+        size_t gl = strlen(w64_gamedir);
+        if (!strncmp(tmp, w64_gamedir, gl) && tmp[gl] == '/' && tmp[gl + 1]) {
+            const char *rel = tmp + gl + 1;
+            const char *mhit = mod_tab_lookup(rel, strlen(rel));
+            if (mhit) {
+                snprintf(out, cap, "%s", mhit);
+                return;
+            }
+        }
+    }
     /* Overlay check: any file previously written under C:\Game\... lives in <userdir>/game_overlay/ */
     if (w64_userdir[0] && w64_gamedir[0]) {
         size_t gl = strlen(w64_gamedir);

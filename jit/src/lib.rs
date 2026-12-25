@@ -362,6 +362,17 @@ impl JitEngine {
         let cached = self.cache_loaded_count.load(Ordering::Relaxed);
         eprintln!("[aot] aot=on-device-v3 aot-harvest-v2 aot-compile-v3 precompile start targets={total} cache_loaded={cached} cache=v{} (logical+CHAININFO+entry/runtime-entry+exports/TLS+direct-closure+jump-tables+blind-RVA-runs+EH/FH3/FH4/SEH+setjmp-resume+leaves/padding+vtable/RTTI/data/TLS-ptrs+reloc+loadcfg/CFG/longjmp+CRT-arrays-via-ptrs+exec-sections+mid-function; AOT-only aot-only=1, no env toggle, no compile-on-miss, no JIT during gameplay)", cache::CACHE_VERSION);
         let st = self.compile_targets(&targets);
+        let mod_va = SEKIRO_MOD_ARCHIVE_VA.load(Ordering::Acquire);
+        if mod_va != 0 {
+            if let Some((orig_fn, orig_eh)) = self.nt_table.get_tagged(mod_va) {
+                SEKIRO_MOD_ORIG_FN.store(orig_fn as usize as u64, Ordering::Release);
+                SEKIRO_MOD_ORIG_EH.store(orig_eh, Ordering::Release);
+                self.nt_table.insert_tagged(mod_va, se_hle_sekiro_archive_hook, false);
+                eprintln!("[mod] Sekiro archive hook active at 0x{:x} (cache=v{})", mod_va, cache::CACHE_VERSION);
+            } else {
+                eprintln!("[mod] WARNING: Sekiro archive target 0x{:x} not compiled; hook skipped", mod_va);
+            }
+        }
         self.link_direct_calls();
         self.aot_locked.store(true, Ordering::Release);
         eprintln!("[aot] precompile done ok={} fail={} panics={} neg_skipped={} total={total} locked=1 (aot-compile-v3 per-target isolation)", st.ok, st.fail, st.panics, st.neg_skipped);
@@ -866,6 +877,59 @@ extern "C" fn se_hle_gx_get_sun_shd(c: *mut SeCpu) -> i32 {
     }
 }
 
+// modloader-v1: Native Sekiro VirtualToArchivePath hook (zero cache bump).
+// Scans Sekiro.exe for ModEngine's verified 14-byte archive function AOB only
+// when W64_MOD_DIRS is non-empty, wraps the compiled ARM64 target before
+// link_direct_calls(), and lets w64_mod_check_archive_path rewrite matched
+// data0:/gamedata:/game_ prefixes to .///// in-place.
+extern "C" {
+    fn w64_mod_check_archive_path(s: *mut u16, len: u64, cap: u64) -> i32;
+}
+static SEKIRO_MOD_ARCHIVE_VA: AtomicU64 = AtomicU64::new(0);
+static SEKIRO_MOD_ORIG_FN: AtomicU64 = AtomicU64::new(0);
+static SEKIRO_MOD_ORIG_EH: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn se_hle_sekiro_archive_hook(c: *mut SeCpu) -> i32 {
+    unsafe {
+        let orig_bits = SEKIRO_MOD_ORIG_FN.load(Ordering::Acquire);
+        if orig_bits == 0 || c.is_null() {
+            return crate::cpu::SE_TARGET;
+        }
+        let orig_fn: SeNtFn64 = core::mem::transmute(orig_bits as usize);
+        let orig_eh = SEKIRO_MOD_ORIG_EH.load(Ordering::Acquire);
+        let va = SEKIRO_MOD_ARCHIVE_VA.load(Ordering::Acquire);
+        let mut rc = memory::invoke_jit(c, va, orig_fn, orig_eh);
+        if rc == SE_TAIL_PENDING && (*c).error == SE_OK {
+            let eng = engine();
+            while rc == SE_TAIL_PENDING && (*c).error == SE_OK {
+                let target = (*c).rip;
+                let Some((f2, eh2)) = eng.nt_fast_lookup(target) else {
+                    if let Some(disp) = (*c).dispatch {
+                        return disp(c, target);
+                    }
+                    (*c).rip = target;
+                    (*c).error = SE_TARGET;
+                    return SE_TARGET;
+                };
+                rc = memory::invoke_jit(c, target, f2, eh2);
+            }
+        }
+        if rc == SE_OK {
+            let res = (*c).r[0];
+            if res >= 0x10000 && res < 0x0000_8000_0000_0000 {
+                // SekiroString { void *breaking; DLString { wchar_t *string; void *unk; u64 len; u64 cap; } }
+                let str_ptr = core::ptr::read_unaligned((res + 8) as *const u64);
+                let slen = core::ptr::read_unaligned((res + 24) as *const u64);
+                let scap = core::ptr::read_unaligned((res + 32) as *const u64);
+                if str_ptr >= 0x10000 && str_ptr < 0x0000_8000_0000_0000 && scap > 7 && slen >= 6 {
+                    let _ = w64_mod_check_archive_path(str_ptr as *mut u16, slen, scap);
+                }
+            }
+        }
+        rc
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_init(
     image_base: u64,
@@ -989,6 +1053,23 @@ pub unsafe extern "C" fn w64_jit_init(
         {
             eng.nt_table.insert_tagged(image_base + off_gx_sun as u64, se_hle_gx_get_sun_shd, false);
             eprintln!("[jit] HLE Sekiro GXScene hook (get_sun_shd) installed at 0x{:x}", image_base + off_gx_sun as u64);
+        }
+        SEKIRO_MOD_ARCHIVE_VA.store(0, Ordering::Release);
+        SEKIRO_MOD_ORIG_FN.store(0, Ordering::Release);
+        let mod_disabled = std::env::var("W64_MOD_DISABLE").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+        let mod_dirs_on = std::env::var("W64_MOD_DIRS").map(|v| !v.trim().is_empty()).unwrap_or(false);
+        if mod_dirs_on && !mod_disabled {
+            const ARCHIVE_AOB: [u8; 14] = [
+                0x40, 0x55, 0x56, 0x41, 0x54, 0x41, 0x55,
+                0x48, 0x83, 0xec, 0x28, 0x4d, 0x8b, 0xe0,
+            ];
+            if let Some(pos) = pe_slice.windows(ARCHIVE_AOB.len()).position(|w| w == ARCHIVE_AOB) {
+                let va = image_base + pos as u64;
+                SEKIRO_MOD_ARCHIVE_VA.store(va, Ordering::Release);
+                eprintln!("[mod] AOB matched Sekiro archive function at 0x{:x} (rva=0x{:x})", va, pos);
+            } else {
+                eprintln!("[mod] WARNING: Sekiro archive function AOB not found; loose overrides will use CreateFileW only");
+            }
         }
     }
     {

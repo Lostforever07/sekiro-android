@@ -888,6 +888,9 @@ public class SottrActivity extends SDLActivity {
             vkMode = saved.startsWith("custom:") ? "auto" : saved;
             nativeSetenv("SOTTR_VK_DRIVER", vkMode);
         }
+        /* modloader-v1: pass active Sekiro loose-file mod roots (colon-separated, priority order) */
+        String modDirsEnv = ModManager.getEnabledModDirsEnv(this, prefs);
+        nativeSetenv("W64_MOD_DIRS", modDirsEnv != null ? modDirsEnv : "");
         /* bundled-turnip-v1: only Auto / forced Bundled Turnip need
          * the extracted driver; System and imported custom skip it. */
         if ("turnip".equals(vkMode) || "auto".equals(vkMode)) extractBundledTurnip();

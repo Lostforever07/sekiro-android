@@ -54,7 +54,7 @@ import java.util.Locale;
  * (Auto / Bundled Turnip / System / Custom .zip/.so), saves, presets, and launches the game.
  */
 public class Launcher extends Activity {
-    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4;
+    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_MOD = 5;
     static final String PREFS = "sottrrecomp";
     static final boolean LOG = "1".equals(System.getenv("W64_LOG")); // loggers-off
     static final String PREF_RES = "res_mode";     // RenderRes modes; saved 900/1080 migrate
@@ -223,7 +223,7 @@ public class Launcher extends Activity {
     private boolean gameReady;
     private ProgressBar bar;
     private Button cancelBtn;
-    private RowButton play, importBtn, packBtn;
+    private RowButton play, importBtn, packBtn, modsBtn;
     private RowButton presetBtn, resBtn, fpsBtn, hudBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, copyLogBtn, exportLogBtn;
     private RowButton perfAsyncBtn, perfAffinityBtn, perfLatencyBtn, perfCacheBtn;
     private RowButton aaBtn, motionBlurBtn, dofBtn, winfgBtn, upscaleBtn, sharpenBtn, langBtn;
@@ -621,7 +621,15 @@ public class Launcher extends Activity {
         updateSettingButtons();
     }
 
+    private void updateModsButton() {
+        if (modsBtn == null) return;
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        modsBtn.setRow("Mod Loader", ModManager.summaryText(this, p),
+                "Sekiro Mod Engine (import .zip or drop folders in files/mods/)");
+    }
+
     private void updateJitCacheButton() {
+        updateModsButton();
         if (clearJitBtn == null) return;
         File u = userDir(this);
         long bytes = dirSize(aotCacheDir(this)) + dirSize(jitCacheDir(this))
@@ -718,6 +726,7 @@ public class Launcher extends Activity {
         sb.append("Touch: layout=").append(touchLayout(p)).append(' ')
           .append(NativePadView.touchEditorDiagnostic(p)).append('\n');
         sb.append("GameDir: ").append(gameDir(this).getAbsolutePath()).append('\n');
+        sb.append("Mods: ").append(ModManager.diagSummary(this, p)).append('\n');
         sb.append("Saves: saves=private-v1 ").append(saveDir(this).getAbsolutePath()).append('\n');
         String mig = readSmallFile(new File(getFilesDir(), ".saves_private_v1_report"));
         sb.append("SaveMigration: ").append(mig.isEmpty() ? "(not run yet)" : mig).append('\n');
@@ -1653,6 +1662,11 @@ public class Launcher extends Activity {
         resetPadBtn.setRow(getString(R.string.btn_reset_controller_short), null,
                 getString(R.string.reset_controller_detail));
         {
+            modsBtn = new RowButton(RowButton.SETTING);
+            modsBtn.setOnClickListener(v -> showModsDialog());
+            updateModsButton();
+        }
+        {
             clearJitBtn = new RowButton(RowButton.SETTING);
             clearJitBtn.setOnClickListener(v -> {
                 File u = userDir(this);
@@ -2309,8 +2323,9 @@ public class Launcher extends Activity {
         optPage.setOrientation(LinearLayout.VERTICAL);
         addTwoColGrid(optPage, SCREEN_OPTIONS, new RowButton[]{
                 importBtn, packBtn,
-                langBtn, clearJitBtn,
-                copyLogBtn, exportLogBtn
+                modsBtn, langBtn,
+                clearJitBtn, copyLogBtn,
+                exportLogBtn
         });
         addBlock(optPage, locationView, 0);
         FrameLayout options = innerScreen(SCREEN_OPTIONS, optPage, screenH, "SETTINGS");
@@ -2669,6 +2684,85 @@ public class Launcher extends Activity {
         holder[0] = dlg;
         if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
         dlg.show();
+    }
+
+    private void showModsDialog() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        java.util.List<ModManager.ModEntry> list = ModManager.list(this, p);
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        java.util.List<String> vals = new java.util.ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            ModManager.ModEntry m = list.get(i);
+            String tag = m.enabled ? "[ON] " : "[OFF] ";
+            labels.add((i + 1) + ". " + tag + m.name + " (" + m.fileCount + " files)");
+            vals.add("mod:" + m.id);
+        }
+        labels.add("+ Import mod (.zip)...");
+        vals.add("__import__");
+        String title = list.isEmpty()
+                ? "Mod Loader (drop in files/mods/ or import .zip)"
+                : "Mod Loader (tap a mod to toggle/reorder/delete)";
+        showRadioDialog(title, labels.toArray(new String[0]), vals.toArray(new String[0]), "",
+            val -> {
+                if ("__import__".equals(val)) {
+                    pickMod();
+                } else if (val != null && val.startsWith("mod:")) {
+                    String modId = val.substring(4);
+                    showSingleModActions(modId);
+                }
+            });
+    }
+
+    private void showSingleModActions(String modId) {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        java.util.List<ModManager.ModEntry> list = ModManager.list(this, p);
+        ModManager.ModEntry target = null;
+        int idx = -1;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(modId)) { target = list.get(i); idx = i; break; }
+        }
+        if (target == null) { showModsDialog(); return; }
+        final ModManager.ModEntry m = target;
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        java.util.List<String> vals = new java.util.ArrayList<>();
+        labels.add(m.enabled ? "Disable mod" : "Enable mod");
+        vals.add("toggle");
+        if (idx > 0) { labels.add("Move up (higher priority)"); vals.add("up"); }
+        if (idx < list.size() - 1) { labels.add("Move down (lower priority)"); vals.add("down"); }
+        labels.add("Delete mod");
+        vals.add("delete");
+        labels.add("< Back to mods list");
+        vals.add("back");
+        showRadioDialog(m.name + " (" + m.fileCount + " files)",
+            labels.toArray(new String[0]), vals.toArray(new String[0]), "",
+            act -> {
+                if ("toggle".equals(act)) {
+                    ModManager.setEnabled(p, m.id, !m.enabled);
+                    updateModsButton();
+                    showModsDialog();
+                } else if ("up".equals(act)) {
+                    ModManager.move(this, p, m.id, -1);
+                    showModsDialog();
+                } else if ("down".equals(act)) {
+                    ModManager.move(this, p, m.id, 1);
+                    showModsDialog();
+                } else if ("delete".equals(act)) {
+                    ModManager.remove(this, p, m.id);
+                    updateModsButton();
+                    showStatus("Deleted mod: " + m.name);
+                    showModsDialog();
+                } else if ("back".equals(act)) {
+                    showModsDialog();
+                }
+            });
+    }
+
+    private void pickMod() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+        startActivityForResult(i, PICK_MOD);
     }
 
     private void showDriverDialog() {
@@ -3457,6 +3551,23 @@ public class Launcher extends Activity {
                     ui.post(() -> showStatus(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage()))));
                 }
             }, "log-export").start();
+            return;
+        }
+        if (req == PICK_MOD && res == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            showStatus("Importing mod...");
+            new Thread(() -> {
+                try {
+                    SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    ModManager.ModEntry m = ModManager.importZip(this, p, uri);
+                    ui.post(() -> {
+                        updateModsButton();
+                        showStatus("Mod imported: " + m.name + " (" + m.fileCount + " files)");
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> showStatus("Mod import failed: " + e.getMessage()));
+                }
+            }, "mod-import").start();
             return;
         }
         if (req == PICK_DRIVER && res == RESULT_OK && data != null && data.getData() != null) {

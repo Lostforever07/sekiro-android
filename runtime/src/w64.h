@@ -190,6 +190,10 @@ int w64_xinput_snapshot(int idx, w64_pad_state_t *out);   /* 1 = connected */
 void w64_rumble_set(int source, uint16_t left, uint16_t right);
 int  w64_rumble_current_amplitude(void);
 
+/* modloader-v1 (k32_file.c): native Sekiro loose-file mod override index */
+int  w64_mod_count(void);
+int  w64_mod_check_archive_path(uint16_t *str, uint64_t len, uint64_t cap);
+
 /* the TEB of the calling thread */
 extern __thread uint8_t *w64_teb;
 #define TEB_STACK_BASE   0x08
