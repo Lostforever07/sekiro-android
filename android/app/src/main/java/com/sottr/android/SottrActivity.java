@@ -43,7 +43,7 @@ public class SottrActivity extends SDLActivity {
     /** Split perf switch: intent extra wins, else saved pref (inheriting legacy master). */
     private static boolean perfExtra(android.content.Intent in, SharedPreferences prefs,
                                      String extra, String prefKey) {
-        if (in != null && in.hasExtra(extra)) return in.getBooleanExtra(extra, true);
+        if (in != null && in.hasExtra(extra)) return in.getBooleanExtra(extra, !Launcher.PREF_PERF_LATENCY.equals(prefKey));
         return Launcher.perfPref(prefs, prefKey);
     }
     private TouchOverlay padView; // NativePadView (default) or Classic PadView

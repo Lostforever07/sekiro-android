@@ -35,6 +35,7 @@ extern "C" {
 extern char w64_userdir[1024];
 void w64_log(const char* fmt, ...);
 void w64_log_error(const char* fmt, ...);
+void w64_cb_register(uint64_t ptr, uint32_t byte_width);
 void* hp_wsi_host_open(uint32_t w, uint32_t h);
 void* hp_wsi_window_handle(void);
 void hp_wsi_present_begin(void);
@@ -410,6 +411,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 w64_log("[res] %s %ux%u mips %u arr %u fmt %u ms %u bind %#x misc %#x: %lld KB", rk_name[k], d->Width, d->Height, d->MipLevels,
                         d->ArraySize, unsigned(d->Format), d->SampleDesc.Count, d->BindFlags, d->MiscFlags, (long long)(b >> 10));
             res_track(a[3], k, b);
+            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
         }
         return r;
     }
@@ -500,13 +502,19 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
     case NK_TEX1D: {
         auto* d = reinterpret_cast<const D3D11_TEXTURE1D_DESC*>(a[1]);
         uint64_t r = call();
-        if (uint32_t(r) == 0 && d) res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false), tex_bytes(d->Width, 1, 1, d->MipLevels, d->ArraySize, d->Format));
+        if (uint32_t(r) == 0 && d) {
+            res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, false), tex_bytes(d->Width, 1, 1, d->MipLevels, d->ArraySize, d->Format));
+            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
+        }
         return r;
     }
     case NK_TEX3D: {
         auto* d = reinterpret_cast<const D3D11_TEXTURE3D_DESC*>(a[1]);
         uint64_t r = call();
-        if (uint32_t(r) == 0 && d) res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, true), tex_bytes(d->Width, d->Height, d->Depth, d->MipLevels, 1, d->Format));
+        if (uint32_t(r) == 0 && d) {
+            res_track(a[3], tex_kind(d->Usage, d->BindFlags, d->MiscFlags, true), tex_bytes(d->Width, d->Height, d->Depth, d->MipLevels, 1, d->Format));
+            if (a[3]) { void* p = *reinterpret_cast<void* const*>(a[3]); if (p) w64_cb_register(reinterpret_cast<uint64_t>(p), 0); }
+        }
         return r;
     }
     case NK_BUF: {
@@ -517,6 +525,15 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                   : (d->BindFlags & D3D11_BIND_INDEX_BUFFER) ? RK_IB : (d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? RK_CB
                   : (d->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || (d->BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? RK_SBUF : RK_BUF;
             res_track(a[3], k, d->ByteWidth);
+            if (a[3]) {
+                void* p = *reinterpret_cast<void* const*>(a[3]);
+                if (p) {
+                    uint32_t cb_bw = ((d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
+                                      d->Usage == D3D11_USAGE_DEFAULT &&
+                                      d->ByteWidth > 0 && d->ByteWidth <= 65536u) ? d->ByteWidth : 0u;
+                    w64_cb_register(reinterpret_cast<uint64_t>(p), cb_bw);
+                }
+            }
         }
         return r;
     }

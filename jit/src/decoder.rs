@@ -1056,6 +1056,17 @@ impl MappedPe {
                 set.insert(t);
             }
         }
+        // Perf #67: seed verified unharvested Sekiro gameplay targets observed in device logs.
+        if self.base == 0x14000_0000 {
+            const SEKIRO_EXTRA_SEEDS: &[u64] = &[
+                0x14137d94d, 0x1413d4b67, 0x141457b22, 0x141457dc1, 0x14145aaee,
+            ];
+            for &t in SEKIRO_EXTRA_SEEDS {
+                if self.valid_leaf_entry(t) {
+                    set.insert(t);
+                }
+            }
+        }
         // Int3-padding boundaries: MSVC pads between functions/funclets,
         // so the address after a run of >= 2 int3s is an entry candidate
         // (a single 0xcc is usually an immediate/displacement byte).
@@ -1370,7 +1381,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
             0x141046d10,
         ];
         for ins in instructions.values() {
-            if inline_leaves.len() >= 16 {
+            if inline_leaves.len() >= 24 {
                 break;
             }
             if ins.mnemonic() != Mnemonic::Call
@@ -1391,9 +1402,9 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                 continue;
             }
             let mut leaf_pc = t;
-            let mut body: Vec<Instruction> = Vec::with_capacity(10);
+            let mut body: Vec<Instruction> = Vec::with_capacity(18);
             let mut ok = false;
-            for _ in 0..11 {
+            for _ in 0..19 {
                 let Some(lbytes) = pe.slice_from(leaf_pc, 15) else { break };
                 let mut ldec = Decoder::with_ip(64, lbytes, leaf_pc, DecoderOptions::NONE);
                 let lins = ldec.decode();
