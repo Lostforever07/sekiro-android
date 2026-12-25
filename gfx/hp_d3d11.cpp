@@ -43,6 +43,7 @@ void w64_sem_release(uint64_t h);
 int w64_native_image(uint64_t va);   // runtime/src/native_call.c: game library + DXVK libraries
 extern uint64_t w64_image_base, w64_image_size;
 uint32_t w64_get_worker_tids(int32_t* out, uint32_t cap, uint32_t* out_gen);
+int w64_get_vregs(uint64_t* bases, uint64_t* sizes, int max_n);
 }
 
 extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -1325,10 +1326,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                *   - DecalParam (0xC0B): disable POM, cap lifetime/fade, enable overlap thin-out
                * Controlled by W64_LIGHT_BREAKABLES (default 1; set 0 to disable). */
               static int spr_done = 0;
-              if (!spr_done && ok >= 1200 && w64_image_base && w64_image_size >= 0x42d2000ULL) {
+              if ((spr_done == 0 && ok >= 1200 || spr_done == 1 && ok >= 2400) && w64_image_base && w64_image_size >= 0x42d2000ULL) {
                   const char* e_lb = getenv("W64_LIGHT_BREAKABLES");
                   int lb_on = (!e_lb || e_lb[0] != '0') ? 1 : 0;
-                  spr_done = 1;
+                  spr_done = lb_on ? (spr_done + 1) : 2;
                   if (lb_on) {
                       /* Build real readable/writable VMA table from /proc/self/maps so PROT_NONE
                        * guest reservations (like 0x736e4964) can NEVER cause SIGSEGV. */
@@ -1399,8 +1400,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
 
                       const char* e_lod = getenv("W64_GFX_LOD_LOW");
                       int far_detail_off = (e_lod && e_lod[0] == '1') ? 1 : 0;
-                      const uint64_t spr_rvas[2] = { 0x3d978c0ULL, 0x3d978d0ULL };
-                      int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0;
+                      /* Perf #63: 5 verified global RVAs near LodParam (0x854981/0x108e035) & SPR_ctor1 (0x10cdf3b) */
+                      const uint64_t spr_rvas[5] = { 0x3c1d500ULL, 0x3d5cf70ULL, 0x3d9ce18ULL, 0x3ea0bf8ULL, 0x3d5abd8ULL };
+                      const int spr_nrvas = 5;
+                      int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0, got_lod = 0;
                       int valid_ptrs = 0, param_seen = 0;
                       char sample_types[3][48] = {{0}, {0}, {0}};
                       std::unordered_set<uint64_t> tried_dat;
@@ -1487,6 +1490,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                   mod++;
                               }
                               w64_log_error("[perf60] patched DecalParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
+                          } else if (!got_lod && std::strcmp(ptype, "LOD_PARAM_ST") == 0) {
+                              got_lod = 1;
+                              w64_log_error("[perf63] found LodParam rows=%u stride=0x%x dat=0x%llx", rows, stride, (unsigned long long)dat);
                           }
                       };
 
@@ -1497,7 +1503,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       static const uint32_t kOff2[] = { 0x00, 0x08, 0x10, 0x18, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88 };
                       static const uint32_t kOff3[] = { 0x00, 0x08, 0x10, 0x68, 0x80 };
 
-                      for (int si = 0; si < 2; si++) {
+                      for (int si = 0; si < spr_nrvas; si++) {
                           if (got_obj && got_lb && (got_lbdd || far_detail_off) && got_dec) break;
                           uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + spr_rvas[si]);
                           if ((spr0 & 7ULL) != 0 || !page_ok(spr0)) continue;
@@ -1528,11 +1534,63 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               }
                           }
                       }
-                      w64_log_error("[perf60] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d seen=%d samples=[%s,%s,%s] ptrs=%d",
-                                    got_obj, got_lb, got_lbdd, far_detail_off, got_dec, param_seen,
-                                    sample_types[0], sample_types[1], sample_types[2], valid_ptrs);
+                      /* Perf #63: If pointer walk missed any target param, run a crash-safe
+                       * mincore() resident-page scan of live VirtualAlloc regions (0 extra RAM committed). */
+                      int mc_pages = 0;
+                      if (!got_obj || !got_lb || !got_dec || !got_lod) {
+                          static uint64_t vr_base[2048], vr_size[2048];
+                          int nvr = w64_get_vregs(vr_base, vr_size, 2048);
+                          std::vector<unsigned char> mc_vec;
+                          const size_t kMaxScanPages = 131072; /* cap at 512MB resident scan */
+                          for (int vi = 0; vi < nvr && mc_pages < (int)kMaxScanPages; vi++) {
+                              if (got_obj && got_lb && got_dec && got_lod) break;
+                              uint64_t base = vr_base[vi];
+                              uint64_t sz = vr_size[vi];
+                              if (sz < 0x10000ULL || sz > (4096ULL << 20)) continue;
+                              if ((base & 0xfffULL) != 0 || !page_rw(base) || !page_rw(base + sz - 1)) continue;
+                              size_t npg = (size_t)((sz + 4095ULL) >> 12);
+                              mc_vec.assign(npg, 0);
+                              if (mincore((void*)(uintptr_t)base, (size_t)sz, mc_vec.data()) != 0) continue;
+                              size_t pg = 0;
+                              while (pg < npg && mc_pages < (int)kMaxScanPages) {
+                                  if (!(mc_vec[pg] & 1u)) { pg++; continue; }
+                                  size_t run_start = pg;
+                                  while (pg < npg && (mc_vec[pg] & 1u) && (pg - run_start) < 256) pg++;
+                                  size_t run_pgs = pg - run_start;
+                                  mc_pages += (int)run_pgs;
+                                  const uint8_t* ptr = (const uint8_t*)(uintptr_t)(base + (uint64_t)run_start * 4096ULL);
+                                  size_t len = run_pgs * 4096ULL;
+                                  /* Search for "_PARAM_ST\0" (all target inline param names contain this) */
+                                  const uint8_t* cur = ptr;
+                                  const uint8_t* end = ptr + len;
+                                  while (cur + 10 <= end) {
+                                      const uint8_t* hit = (const uint8_t*)std::memchr(cur, '_', (size_t)(end - cur));
+                                      if (!hit || hit + 10 > end) break;
+                                      if (std::memcmp(hit, "_PARAM_ST", 9) == 0 && hit[9] == 0) {
+                                          /* Walk back up to 32 bytes to start of uppercase param name */
+                                          const uint8_t* s0 = hit;
+                                          while (s0 > ptr && (hit - s0) < 32) {
+                                              uint8_t ch = s0[-1];
+                                              if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') s0--;
+                                              else break;
+                                          }
+                                          uint64_t saddr = (uint64_t)(uintptr_t)s0;
+                                          if (saddr >= base + 0x0c) {
+                                              uint64_t dat = saddr - 0x0c;
+                                              if ((dat & 7ULL) == 0) try_param_dat(dat);
+                                          }
+                                      }
+                                      cur = hit + 1;
+                                  }
+                              }
+                          }
+                      }
+                      if (got_obj && got_lb && got_dec) spr_done = 2; /* all core params patched, no retry needed */
+                      w64_log_error("[perf63] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d lod=%d seen=%d samples=[%s,%s,%s] ptrs=%d mc_pg=%d",
+                                    got_obj, got_lb, got_lbdd, far_detail_off, got_dec, got_lod, param_seen,
+                                    sample_types[0], sample_types[1], sample_types[2], valid_ptrs, mc_pages);
                       if (param_seen == 0) {
-                          for (int si = 0; si < 2; si++) {
+                          for (int si = 0; si < spr_nrvas; si++) {
                               uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + spr_rvas[si]);
                               char dbuf[384];
                               int pos = snprintf(dbuf, sizeof(dbuf), "[perf61] spr[%d] rva=0x%llx val=0x%llx:",

@@ -198,6 +198,8 @@ typedef struct {
     uint64_t cs_srv[16];
     uint64_t hs_srv[16];
     uint64_t ds_srv[16];
+    uint64_t ds_srv_fn, hs_srv_fn;
+    uint16_t ds_srv_mask, hs_srv_mask;
     uint64_t vb[16];
     uint32_t vb_stride[16];
     uint32_t vb_off[16];
@@ -259,6 +261,25 @@ typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
  * Zero cross-core false sharing on g_d3d_epoch; stats flushed only on Present or every 65536 calls. */
 static _Atomic(void *) g_d3d11_imm_ctx = NULL;
 static _Atomic uint32_t g_d3d_epoch __attribute__((aligned(64))) = 1;
+static _Atomic int g_d3d_ever_ds = 0, g_d3d_ever_hs = 0;
+static int w64_no_tess_srv_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("W64_D3D_NO_TESS_SRV"); v = (!e || e[0] != '0') ? 1 : 0; }
+    return v;
+}
+static void w64_flush_deferred_srv(uint64_t ctx, uint64_t srv_fn, uint64_t *arr, uint16_t *mask) {
+    uint16_t m = *mask;
+    if (!m || !srv_fn) { *mask = 0; return; }
+    *mask = 0;
+    uint32_t i = 0;
+    while (i < 16) {
+        if (!(m & (1u << i))) { i++; continue; }
+        uint32_t j = i + 1;
+        while (j < 16 && (m & (1u << j))) j++;
+        ((ncall4_t)(uintptr_t)srv_fn)(ctx, i, j - i, (uint64_t)(uintptr_t)&arr[i]);
+        i = j;
+    }
+}
 static _Atomic uint64_t g_sc_hits __attribute__((aligned(64))) = 0;
 static _Atomic uint64_t g_sc_total = 0;
 static _Atomic uint64_t g_nk_miss[NK_COUNT_MAX];
@@ -339,6 +360,7 @@ static inline void w64_sc_reset(d3d_sc_t *sc, uint64_t ctx, uint32_t ep)
     memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv)); memset(sc->gs_srv, 0xff, sizeof(sc->gs_srv)); memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv)); memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
     memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv));
     memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
+    sc->ds_srv_mask = 0; sc->hs_srv_mask = 0;
     memset(sc->vb, 0xff, sizeof(sc->vb));
     memset(sc->vb_stride, 0xff, sizeof(sc->vb_stride));
     memset(sc->vb_off, 0xff, sizeof(sc->vb_off));
@@ -494,6 +516,10 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             }
             break;
         case NK_STATE_HS:
+            if (a1 != 0) {
+                atomic_store_explicit(&g_d3d_ever_hs, 1, memory_order_release);
+                w64_flush_deferred_srv(a0, sc->hs_srv_fn, sc->hs_srv, &sc->hs_srv_mask);
+            }
             if ((uint32_t)a3 == 0) {
                 if (sc->hs == a1) { sc->hits++; *rax_out = 0; return 1; }
                 sc->hs = a1;
@@ -502,6 +528,10 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             }
             break;
         case NK_STATE_DSS:
+            if (a1 != 0) {
+                atomic_store_explicit(&g_d3d_ever_ds, 1, memory_order_release);
+                w64_flush_deferred_srv(a0, sc->ds_srv_fn, sc->ds_srv, &sc->ds_srv_mask);
+            }
             if ((uint32_t)a3 == 0) {
                 if (sc->ds_sh == a1) { sc->hits++; *rax_out = 0; return 1; }
                 sc->ds_sh = a1;
@@ -634,9 +664,19 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             if (w64_sc_check_slots(sc->hs_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
                 sc->hits++; *rax_out = 0; return 1;
             }
+            if (w64_no_tess_srv_on() && !atomic_load_explicit(&g_d3d_ever_hs, memory_order_acquire) && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
+                sc->hs_srv_fn = fn;
+                for (uint32_t i = 0; i < (uint32_t)a2; i++) sc->hs_srv_mask |= (uint16_t)(1u << ((uint32_t)a1 + i));
+                sc->hits++; *rax_out = 0; return 1;
+            }
             break;
         case NK_STATE_DSSRV:
             if (w64_sc_check_slots(sc->ds_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
+                sc->hits++; *rax_out = 0; return 1;
+            }
+            if (w64_no_tess_srv_on() && !atomic_load_explicit(&g_d3d_ever_ds, memory_order_acquire) && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
+                sc->ds_srv_fn = fn;
+                for (uint32_t i = 0; i < (uint32_t)a2; i++) sc->ds_srv_mask |= (uint16_t)(1u << ((uint32_t)a1 + i));
                 sc->hits++; *rax_out = 0; return 1;
             }
             break;

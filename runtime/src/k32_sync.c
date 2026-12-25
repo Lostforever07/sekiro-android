@@ -370,6 +370,20 @@ static void VirtualFree_(CPU *c)
     RET(0);
 }
 
+/* Perf #63: Read-only snapshot of live VirtualAlloc regions for crash-safe param scan. */
+int w64_get_vregs(uint64_t *bases, uint64_t *sizes, int max_n)
+{
+    int n = 0;
+    pthread_mutex_lock(&g_vmu);
+    for (vreg_t *r = g_vregs; r && n < max_n; r = r->next) {
+        bases[n] = r->base;
+        sizes[n] = r->size;
+        n++;
+    }
+    pthread_mutex_unlock(&g_vmu);
+    return n;
+}
+
 /* All guest memory stays readable and writable (lifted code never executes guest pages), so a
  * protection change only has to report the previous protection. */
 static void VirtualProtect_(CPU *c) { if (A(3)) wr32(A(3), 0x04 /* PAGE_READWRITE */); RET(1); }
