@@ -1534,18 +1534,37 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               }
                           }
                       }
-                      /* Perf #63: If pointer walk missed any target param, run a crash-safe
-                       * mincore() resident-page scan of live VirtualAlloc regions (0 extra RAM committed). */
+                      /* Perf #64: Scan resident pages of VirtualAlloc regions (and rw-p heap VMAs)
+                       * at 16-byte stride for Sekiro PARAM headers (format2D == 0x83/0x03 at +0x2d).
+                       * Sekiro 1.06 uses OffsetParamType (0x83), where paramType string lives at
+                       * dat + *(uint64_t*)(dat + 0x10) near the end of the buffer, not inline at +0x0c. */
                       int mc_pages = 0;
                       if (!got_obj || !got_lb || !got_dec || !got_lod) {
+                          std::vector<std::pair<uint64_t, uint64_t>> regions;
+                          regions.reserve(2560);
                           static uint64_t vr_base[2048], vr_size[2048];
                           int nvr = w64_get_vregs(vr_base, vr_size, 2048);
+                          for (int vi = 0; vi < nvr; vi++) {
+                              regions.push_back({vr_base[vi], vr_size[vi]});
+                          }
+                          /* Also include large writable VMAs >= 1MB in guest heap range (covers HeapAlloc) */
+                          for (const auto& v : vmas) {
+                              if (v.rw != 2) continue;
+                              uint64_t sz = v.hi - v.lo;
+                              if (sz < (1ULL << 20) || sz > (2048ULL << 20)) continue;
+                              if (v.lo < w64_image_base + w64_image_size) continue;
+                              bool dup = false;
+                              for (int vi = 0; vi < nvr; vi++) {
+                                  if (v.lo >= vr_base[vi] && v.hi <= vr_base[vi] + vr_size[vi]) { dup = true; break; }
+                              }
+                              if (!dup) regions.push_back({v.lo, sz});
+                          }
                           std::vector<unsigned char> mc_vec;
-                          const size_t kMaxScanPages = 131072; /* cap at 512MB resident scan */
-                          for (int vi = 0; vi < nvr && mc_pages < (int)kMaxScanPages; vi++) {
+                          const size_t kMaxScanPages = 524288; /* cap at 2GB resident scan */
+                          for (size_t ri = 0; ri < regions.size() && mc_pages < (int)kMaxScanPages; ri++) {
                               if (got_obj && got_lb && got_dec && got_lod) break;
-                              uint64_t base = vr_base[vi];
-                              uint64_t sz = vr_size[vi];
+                              uint64_t base = regions[ri].first;
+                              uint64_t sz = regions[ri].second;
                               if (sz < 0x10000ULL || sz > (4096ULL << 20)) continue;
                               if ((base & 0xfffULL) != 0 || !page_rw(base) || !page_rw(base + sz - 1)) continue;
                               size_t npg = (size_t)((sz + 4095ULL) >> 12);
@@ -1555,38 +1574,30 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                               while (pg < npg && mc_pages < (int)kMaxScanPages) {
                                   if (!(mc_vec[pg] & 1u)) { pg++; continue; }
                                   size_t run_start = pg;
-                                  while (pg < npg && (mc_vec[pg] & 1u) && (pg - run_start) < 256) pg++;
+                                  while (pg < npg && (mc_vec[pg] & 1u) && (pg - run_start) < 512) pg++;
                                   size_t run_pgs = pg - run_start;
                                   mc_pages += (int)run_pgs;
                                   const uint8_t* ptr = (const uint8_t*)(uintptr_t)(base + (uint64_t)run_start * 4096ULL);
                                   size_t len = run_pgs * 4096ULL;
-                                  /* Search for "_PARAM_ST\0" (all target inline param names contain this) */
-                                  const uint8_t* cur = ptr;
-                                  const uint8_t* end = ptr + len;
-                                  while (cur + 10 <= end) {
-                                      const uint8_t* hit = (const uint8_t*)std::memchr(cur, '_', (size_t)(end - cur));
-                                      if (!hit || hit + 10 > end) break;
-                                      if (std::memcmp(hit, "_PARAM_ST", 9) == 0 && hit[9] == 0) {
-                                          /* Walk back up to 32 bytes to start of uppercase param name */
-                                          const uint8_t* s0 = hit;
-                                          while (s0 > ptr && (hit - s0) < 32) {
-                                              uint8_t ch = s0[-1];
-                                              if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') s0--;
-                                              else break;
-                                          }
-                                          uint64_t saddr = (uint64_t)(uintptr_t)s0;
-                                          if (saddr >= base + 0x0c) {
-                                              uint64_t dat = saddr - 0x0c;
-                                              if ((dat & 7ULL) == 0) try_param_dat(dat);
+                                  if (len < 0x80) continue;
+                                  size_t lim = len - 0x68;
+                                  for (size_t off = 0; off < lim; off += 16) {
+                                      uint32_t f2c;
+                                      std::memcpy(&f2c, ptr + off + 0x2c, 4);
+                                      /* bigEndian=0, format2D=0x83 or 0x03, format2E<=0x0f, paramdefFmt=0 */
+                                      if ((f2c & 0xff00ff7fu) == 0x00000300u && ((f2c >> 16) & 0xffu) <= 0x0fu) {
+                                          uint16_t rc;
+                                          std::memcpy(&rc, ptr + off + 0x0a, 2);
+                                          if (rc >= 1 && rc <= 50000) {
+                                              try_param_dat((uint64_t)(uintptr_t)(ptr + off));
                                           }
                                       }
-                                      cur = hit + 1;
                                   }
                               }
                           }
                       }
                       if (got_obj && got_lb && got_dec) spr_done = 2; /* all core params patched, no retry needed */
-                      w64_log_error("[perf63] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d lod=%d seen=%d samples=[%s,%s,%s] ptrs=%d mc_pg=%d",
+                      w64_log_error("[perf64] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d lod=%d seen=%d samples=[%s,%s,%s] ptrs=%d mc_pg=%d",
                                     got_obj, got_lb, got_lbdd, far_detail_off, got_dec, got_lod, param_seen,
                                     sample_types[0], sample_types[1], sample_types[2], valid_ptrs, mc_pages);
                       if (param_seen == 0) {

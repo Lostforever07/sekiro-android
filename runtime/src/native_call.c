@@ -261,7 +261,7 @@ typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
  * Zero cross-core false sharing on g_d3d_epoch; stats flushed only on Present or every 65536 calls. */
 static _Atomic(void *) g_d3d11_imm_ctx = NULL;
 static _Atomic uint32_t g_d3d_epoch __attribute__((aligned(64))) = 1;
-static _Atomic int g_d3d_ever_ds = 0, g_d3d_ever_hs = 0;
+static _Atomic uint64_t g_d3d_cur_ds = 0, g_d3d_cur_hs = 0;
 static int w64_no_tess_srv_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("W64_D3D_NO_TESS_SRV"); v = (!e || e[0] != '0') ? 1 : 0; }
@@ -516,8 +516,8 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             }
             break;
         case NK_STATE_HS:
+            atomic_store_explicit(&g_d3d_cur_hs, a1, memory_order_release);
             if (a1 != 0) {
-                atomic_store_explicit(&g_d3d_ever_hs, 1, memory_order_release);
                 w64_flush_deferred_srv(a0, sc->hs_srv_fn, sc->hs_srv, &sc->hs_srv_mask);
             }
             if ((uint32_t)a3 == 0) {
@@ -528,8 +528,8 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             }
             break;
         case NK_STATE_DSS:
+            atomic_store_explicit(&g_d3d_cur_ds, a1, memory_order_release);
             if (a1 != 0) {
-                atomic_store_explicit(&g_d3d_ever_ds, 1, memory_order_release);
                 w64_flush_deferred_srv(a0, sc->ds_srv_fn, sc->ds_srv, &sc->ds_srv_mask);
             }
             if ((uint32_t)a3 == 0) {
@@ -664,7 +664,7 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             if (w64_sc_check_slots(sc->hs_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
                 sc->hits++; *rax_out = 0; return 1;
             }
-            if (w64_no_tess_srv_on() && !atomic_load_explicit(&g_d3d_ever_hs, memory_order_acquire) && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
+            if (w64_no_tess_srv_on() && atomic_load_explicit(&g_d3d_cur_hs, memory_order_acquire) == 0 && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
                 sc->hs_srv_fn = fn;
                 for (uint32_t i = 0; i < (uint32_t)a2; i++) sc->hs_srv_mask |= (uint16_t)(1u << ((uint32_t)a1 + i));
                 sc->hits++; *rax_out = 0; return 1;
@@ -674,7 +674,7 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             if (w64_sc_check_slots(sc->ds_srv, 16, (uint32_t)a1, (uint32_t)a2, (const uint64_t *)(uintptr_t)a3)) {
                 sc->hits++; *rax_out = 0; return 1;
             }
-            if (w64_no_tess_srv_on() && !atomic_load_explicit(&g_d3d_ever_ds, memory_order_acquire) && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
+            if (w64_no_tess_srv_on() && atomic_load_explicit(&g_d3d_cur_ds, memory_order_acquire) == 0 && (uint32_t)a1 < 16 && (uint32_t)a2 <= 16 - (uint32_t)a1) {
                 sc->ds_srv_fn = fn;
                 for (uint32_t i = 0; i < (uint32_t)a2; i++) sc->ds_srv_mask |= (uint16_t)(1u << ((uint32_t)a1 + i));
                 sc->hits++; *rax_out = 0; return 1;
