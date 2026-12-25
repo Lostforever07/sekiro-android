@@ -59,7 +59,7 @@ void w64_prof_dump_and_reset(void);
 
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16, NK_ENUM_ADAPTER = 30, NK_ENUM_OUTPUT = 31,
-       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF,
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF, NK_SRV,
        NK_STATE_VS = 60, NK_STATE_PS, NK_STATE_GS, NK_STATE_CS, NK_STATE_HS, NK_STATE_DSS, NK_STATE_IL, NK_STATE_TOPO, NK_STATE_RS, NK_STATE_DS, NK_STATE_BS, NK_STATE_IB,
        NK_STATE_VSCB, NK_STATE_PSCB, NK_STATE_GSCB, NK_STATE_CSCB, NK_STATE_HSCB, NK_STATE_DSCB,
        NK_STATE_VSSMP, NK_STATE_PSSMP, NK_STATE_GSSMP, NK_STATE_CSSMP, NK_STATE_HSSMP, NK_STATE_DSSMP,
@@ -368,7 +368,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
         }
         D3D11_TEXTURE2D_DESC low_desc;
         if (low_tex_cap >= 16 && d && a2 &&
-            d->Usage == D3D11_USAGE_IMMUTABLE &&
+            (d->Usage == D3D11_USAGE_IMMUTABLE || d->Usage == D3D11_USAGE_DEFAULT) &&
             d->BindFlags == D3D11_BIND_SHADER_RESOURCE &&
             d->CPUAccessFlags == 0 && d->MiscFlags == 0 &&
             d->ArraySize == 1 && d->SampleDesc.Count == 1 &&
@@ -412,6 +412,63 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
             res_track(a[3], k, b);
         }
         return r;
+    }
+    case NK_SRV: {              // (this, pResource, pDesc, ppSRView): W64_LOW_TEX MostDetailedMip clamp
+        static int low_tex_cap = -1;
+        static unsigned long srv_cap_hits = 0;
+        if (low_tex_cap < 0) {
+            const char* e = getenv("W64_LOW_TEX");
+            low_tex_cap = (e && *e) ? atoi(e) : 0;
+        }
+        uint64_t a2 = a[2];
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
+        if (low_tex_cap >= 16 && a[1]) {
+            auto* res = reinterpret_cast<ID3D11Resource*>(a[1]);
+            D3D11_RESOURCE_DIMENSION rtype = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+            res->GetType(&rtype);
+            if (rtype == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                D3D11_TEXTURE2D_DESC td;
+                reinterpret_cast<ID3D11Texture2D*>(res)->GetDesc(&td);
+                if ((td.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)) == 0 &&
+                    td.MipLevels >= 3 &&
+                    td.SampleDesc.Count == 1 &&
+                    (td.Width > (UINT)low_tex_cap || td.Height > (UINT)low_tex_cap)) {
+                    UINT skip = 0, w = td.Width, h = td.Height;
+                    while (skip + 1 < td.MipLevels && (w > (UINT)low_tex_cap || h > (UINT)low_tex_cap)) {
+                        w >>= 1; h >>= 1; skip++;
+                    }
+                    if (skip > 0) {
+                        if (!a2 && td.ArraySize == 1 && (td.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) == 0) {
+                            std::memset(&srvd, 0, sizeof(srvd));
+                            srvd.Format = td.Format;
+                            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                            srvd.Texture2D.MostDetailedMip = skip;
+                            srvd.Texture2D.MipLevels = td.MipLevels - skip;
+                            a2 = reinterpret_cast<uint64_t>(&srvd);
+                            if (++srv_cap_hits == 1 || srv_cap_hits % 500 == 0)
+                                w64_log("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips, default)",
+                                        low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
+                        } else if (a2) {
+                            srvd = *reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC*>(a2);
+                            if (srvd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+                                srvd.Texture2D.MostDetailedMip < skip) {
+                                UINT delta = skip - srvd.Texture2D.MostDetailedMip;
+                                srvd.Texture2D.MostDetailedMip = skip;
+                                if (srvd.Texture2D.MipLevels != (UINT)-1) {
+                                    srvd.Texture2D.MipLevels = (srvd.Texture2D.MipLevels > delta)
+                                        ? (srvd.Texture2D.MipLevels - delta) : 1u;
+                                }
+                                a2 = reinterpret_cast<uint64_t>(&srvd);
+                                if (++srv_cap_hits == 1 || srv_cap_hits % 500 == 0)
+                                    w64_log("[tex] W64_LOW_TEX=%d SRV-capped #%lu -> %ux%u (skip %u/%u mips)",
+                                            low_tex_cap, srv_cap_hits, w, h, skip, td.MipLevels);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return reinterpret_cast<NFn>(fn)(a[0], a[1], a2, a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
     }
     case NK_TEX1D: {
         auto* d = reinterpret_cast<const D3D11_TEXTURE1D_DESC*>(a[1]);
@@ -518,8 +575,9 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         static const Slot dev[] = {
             { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D }, { vidx(&ID3D11Device::CreateTexture1D), NK_TEX1D },
             { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
+            { vidx(&ID3D11Device::CreateShaderResourceView), NK_SRV },
         };
-        if ((k = probe<ID3D11Device>(self, fn, dev, 4))) return k;
+        if ((k = probe<ID3D11Device>(self, fn, dev, 5))) return k;
     }
     if (trace_on()) {
         static const Slot tr[] = {
@@ -1319,328 +1377,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                       }
                   }
               }
-              /* Perf #58: 1-time crash-proof SoloParamRepository patcher for:
-               *   - ObjectParam (0x118B): fast breakStopTime + fragment fade + no debris impulse/collide (hp > 0 only)
-               *   - LoadBalancerParam (0x50B): activate sfxParticleHalf + VFX/SFX omits immediately
-               *   - LoadBalancerDrawDistScaleParam (0x80B): gentle dynamic draw-dist scaling
-               *   - DecalParam (0xC0B): disable POM, cap lifetime/fade, enable overlap thin-out
-               * Controlled by W64_LIGHT_BREAKABLES (default 1; set 0 to disable). */
-              static int spr_done = 0;
-              if ((spr_done == 0 && ok >= 1200 || spr_done == 1 && ok >= 2400) && w64_image_base && w64_image_size >= 0x42d2000ULL) {
-                  const char* e_lb = getenv("W64_LIGHT_BREAKABLES");
-                  int lb_on = (!e_lb || e_lb[0] != '0') ? 1 : 0;
-                  spr_done = lb_on ? (spr_done + 1) : 2;
-                  if (lb_on) {
-                      /* Build real readable/writable VMA table from /proc/self/maps so PROT_NONE
-                       * guest reservations (like 0x736e4964) can NEVER cause SIGSEGV. */
-                      struct VmaRange { uint64_t lo, hi; uint8_t rw; };
-                      std::vector<VmaRange> vmas;
-                      vmas.reserve(16384);
-                      if (FILE* mf = std::fopen("/proc/self/maps", "r")) {
-                          char line[384];
-                          while (std::fgets(line, sizeof(line), mf)) {
-                              unsigned long long lo = 0, hi = 0;
-                              char perms[8] = {0};
-                              if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && perms[0] == 'r') {
-                                  if (hi <= 0x140000000ULL) continue; /* skip low 32-bit/non-guest space */
-                                  vmas.push_back({(uint64_t)lo, (uint64_t)hi, (uint8_t)((perms[1] == 'w') ? 2 : 1)});
-                              }
-                          }
-                          std::fclose(mf);
-                      }
-                      int nvma = (int)vmas.size();
-                      auto page_ok = [&](uint64_t a) -> bool {
-                          if (a < 0x140000000ULL || a >= 0x0000800000000000ULL) return false;
-                          int l = 0, r = nvma - 1;
-                          while (l <= r) {
-                              int m = (l + r) >> 1;
-                              if (a < vmas[m].lo) r = m - 1;
-                              else if (a >= vmas[m].hi) l = m + 1;
-                              else return true;
-                          }
-                          return false;
-                      };
-                      auto page_rw = [&](uint64_t a) -> bool {
-                          if (a < 0x140000000ULL || a >= 0x0000800000000000ULL) return false;
-                          int l = 0, r = nvma - 1;
-                          while (l <= r) {
-                              int m = (l + r) >> 1;
-                              if (a < vmas[m].lo) r = m - 1;
-                              else if (a >= vmas[m].hi) l = m + 1;
-                              else return vmas[m].rw == 2;
-                          }
-                          return false;
-                      };
-                      auto read_param_type = [&](uint64_t dat, char out[48]) -> bool {
-                          if ((dat & 7ULL) != 0 || !page_ok(dat) || !page_ok(dat + 0x68)) return false;
-                          uint16_t rc = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
-                          if (rc == 0 || rc > 50000) return false;
-                          auto try_str = [&](uint64_t saddr) -> bool {
-                              if (!page_ok(saddr) || !page_ok(saddr + 31)) return false;
-                              const volatile char* s = reinterpret_cast<const volatile char*>(saddr);
-                              char c0 = s[0];
-                              if (c0 < 'A' || c0 > 'Z') return false;
-                              int n = 0;
-                              while (n < 46) {
-                                  char c = s[n];
-                                  if (c == 0) break;
-                                  if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
-                                  out[n++] = c;
-                              }
-                              out[n] = 0;
-                              return n >= 6 && n < 46 && out[n - 3] == '_' && out[n - 2] == 'S' && out[n - 1] == 'T';
-                          };
-                          /* Check inline ASCII at dat+0x0c (FormatVersion < 202 / short name) */
-                          if (try_str(dat + 0x0c)) return true;
-                          /* Check 64-bit paramTypeOffset at dat+0x10 (FormatVersion 202 long name) */
-                          uint64_t pt_off = *reinterpret_cast<const volatile uint64_t*>(dat + 0x10);
-                          if (pt_off >= 0x40 && pt_off < 0x04000000ULL && try_str(dat + pt_off)) return true;
-                          return false;
-                      };
-
-                      const char* e_lod = getenv("W64_GFX_LOD_LOW");
-                      int far_detail_off = (e_lod && e_lod[0] == '1') ? 1 : 0;
-                      /* Perf #63: 5 verified global RVAs near LodParam (0x854981/0x108e035) & SPR_ctor1 (0x10cdf3b) */
-                      const uint64_t spr_rvas[5] = { 0x3c1d500ULL, 0x3d5cf70ULL, 0x3d9ce18ULL, 0x3ea0bf8ULL, 0x3d5abd8ULL };
-                      const int spr_nrvas = 5;
-                      int got_obj = 0, got_lb = 0, got_lbdd = 0, got_dec = 0, got_lod = 0;
-                      int valid_ptrs = 0, param_seen = 0;
-                      char sample_types[3][48] = {{0}, {0}, {0}};
-                      std::unordered_set<uint64_t> tried_dat;
-                      tried_dat.reserve(2048);
-
-                      auto try_param_dat = [&](uint64_t dat) {
-                          if (!tried_dat.insert(dat).second) return;
-                          char ptype[48];
-                          if (!read_param_type(dat, ptype)) return;
-                          if (param_seen < 3) std::memcpy(sample_types[param_seen], ptype, 48);
-                          param_seen++;
-                          uint16_t rows = *reinterpret_cast<const volatile uint16_t*>(dat + 0x0a);
-                          uint64_t r0 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x48);
-                          if (r0 < 0x40 || r0 > 0x04000000ULL || !page_ok(dat + r0)) return;
-                          uint32_t stride = 0;
-                          if (rows >= 2) {
-                              uint64_t r1 = *reinterpret_cast<const volatile uint64_t*>(dat + 0x60);
-                              if (r1 <= r0 || (r1 - r0) > 0x2000) return;
-                              stride = (uint32_t)(r1 - r0);
-                          }
-                          if (!got_obj && std::strcmp(ptype, "OBJECT_PARAM_ST") == 0 && (rows < 2 || stride == 0x118u)) {
-                              got_obj = 1;
-                              uint32_t mod = 0;
-                              for (uint32_t r = 0; r < rows; r++) {
-                                  uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
-                                  uint64_t row = dat + roff;
-                                  if (!page_rw(row) || !page_rw(row + 0x117)) continue;
-                                  int16_t hp = *reinterpret_cast<const volatile int16_t*>(row + 0x000);
-                                  if (hp <= 0) continue; /* never touch indestructible doors/bridges/ladders */
-                                  volatile uint8_t* f0a = reinterpret_cast<volatile uint8_t*>(row + 0x00a);
-                                  *f0a = (uint8_t)(*f0a & ~(1u << 4)); /* isAddRigidImpulse_ByDamage = 0 */
-                                  *reinterpret_cast<volatile float*>(row + 0x028) = 0.05f; /* breakStopTime */
-                                  *reinterpret_cast<volatile float*>(row + 0x080) = 0.25f; /* FragmentInvisibleWaitTime */
-                                  *reinterpret_cast<volatile float*>(row + 0x084) = 0.25f; /* FragmentInvisibleTime */
-                                  *reinterpret_cast<volatile uint8_t*>(row + 0x0a9) = 0;   /* isUserPhysicForChrCollide = 0 */
-                                  mod++;
-                              }
-                              w64_log_error("[perf60] patched ObjectParam rows=%u breakables=%u stride=0x%x", rows, mod, stride);
-                          } else if (!got_lb && std::strcmp(ptype, "LOAD_BALANCER_PARAM_ST") == 0 && (rows < 2 || stride == 0x50u)) {
-                              got_lb = 1;
-                              uint32_t mod = 0;
-                              for (uint32_t r = 0; r < rows; r++) {
-                                  uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
-                                  uint64_t row = dat + roff;
-                                  if (!page_rw(row) || !page_rw(row + 0x4f)) continue;
-                                  *reinterpret_cast<volatile float*>(row + 0x000) = 58.0f; /* lowerFpsThreshold */
-                                  *reinterpret_cast<volatile float*>(row + 0x004) = 60.0f; /* upperFpsThreshold */
-                                  *reinterpret_cast<volatile uint32_t*>(row + 0x008) = 1u; /* lowerFpsContinousCount */
-                                  *reinterpret_cast<volatile uint32_t*>(row + 0x014) = 1u; /* upAfterChangeSleep */
-                                  for (uint32_t b = 0x18; b <= 0x29; b++) {
-                                      *reinterpret_cast<volatile uint8_t*>(row + b) = 0;
-                                  }
-                                  mod++;
-                              }
-                              w64_log_error("[perf60] patched LoadBalancerParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                          } else if (!got_lbdd && !far_detail_off && std::strcmp(ptype, "LOAD_BALANCER_DRAW_DIST_SCALE_PARAM_ST") == 0 && (rows < 2 || stride == 0x80u)) {
-                              got_lbdd = 1;
-                              uint32_t mod = 0;
-                              for (uint32_t r = 0; r < rows; r++) {
-                                  uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
-                                  uint64_t row = dat + roff;
-                                  if (!page_rw(row) || !page_rw(row + 0x7f)) continue;
-                                  for (uint32_t lv = 0; lv <= 20; lv++) {
-                                      *reinterpret_cast<volatile float*>(row + lv * 4) = (lv < 10) ? 0.70f : 0.55f;
-                                  }
-                                  mod++;
-                              }
-                              w64_log_error("[perf60] patched LoadBalancerDrawDistScaleParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                          } else if (!got_dec && std::strcmp(ptype, "DECAL_PARAM_ST") == 0 && (rows < 2 || stride == 0xc0u)) {
-                              got_dec = 1;
-                              uint32_t mod = 0;
-                              for (uint32_t r = 0; r < rows; r++) {
-                                  uint64_t roff = *reinterpret_cast<const volatile uint64_t*>(dat + 0x40 + (uint64_t)r * 24 + 8);
-                                  uint64_t row = dat + roff;
-                                  if (!page_rw(row) || !page_rw(row + 0xbf)) continue;
-                                  volatile uint32_t* fl = reinterpret_cast<volatile uint32_t*>(row + 0x024);
-                                  *fl = (*fl & ~(1u << 17)); /* usePom = 0 */
-                                  *reinterpret_cast<volatile uint8_t*>(row + 0x093) = 1; /* bLifeEnable = 1 */
-                                  volatile float* lt = reinterpret_cast<volatile float*>(row + 0x098);
-                                  if (*lt <= 0.0f || *lt > 3.0f) *lt = 3.0f; /* lifeTimeSec */
-                                  volatile float* fo = reinterpret_cast<volatile float*>(row + 0x09c);
-                                  if (*fo <= 0.0f || *fo > 1.0f) *fo = 1.0f; /* fadeOutTimeSec */
-                                  *reinterpret_cast<volatile uint8_t*>(row + 0x0a2) = 1; /* bDistThinOutEnable = 1 */
-                                  mod++;
-                              }
-                              w64_log_error("[perf60] patched DecalParam rows=%u mod=%u stride=0x%x", rows, mod, stride);
-                          } else if (!got_lod && std::strcmp(ptype, "LOD_PARAM_ST") == 0) {
-                              got_lod = 1;
-                              w64_log_error("[perf63] found LodParam rows=%u stride=0x%x dat=0x%llx", rows, stride, (unsigned long long)dat);
-                          }
-                      };
-
-                      /* Bounded per-root FD4 ParamResCap walker (no global DFS starvation):
-                       * Every bucket pointer in SoloParamRepository (0x3d978c0) is checked
-                       * independently across Sekiro's ParamResCap -> ParamHeader -> PARAM chain. */
-                      static const uint32_t kOff1[] = { 0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88 };
-                      static const uint32_t kOff2[] = { 0x00, 0x08, 0x10, 0x18, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88 };
-                      static const uint32_t kOff3[] = { 0x00, 0x08, 0x10, 0x68, 0x80 };
-
-                      for (int si = 0; si < spr_nrvas; si++) {
-                          if (got_obj && got_lb && (got_lbdd || far_detail_off) && got_dec) break;
-                          uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + spr_rvas[si]);
-                          if ((spr0 & 7ULL) != 0 || !page_ok(spr0)) continue;
-                          for (uint32_t off = 0x40; off < 0x5000; off += 8) {
-                              if (got_obj && got_lb && (got_lbdd || far_detail_off) && got_dec) break;
-                              if (!page_ok(spr0 + off)) break;
-                              uint64_t p = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
-                              if (!p || (p & 7ULL) != 0 || !page_ok(p)) continue;
-                              valid_ptrs++;
-                              try_param_dat(p);
-                              for (uint32_t o1 : kOff1) {
-                                  if (!page_ok(p + o1)) continue;
-                                  uint64_t q = *reinterpret_cast<const volatile uint64_t*>(p + o1);
-                                  if (!q || (q & 7ULL) != 0 || !page_ok(q)) continue;
-                                  try_param_dat(q);
-                                  for (uint32_t o2 : kOff2) {
-                                      if (!page_ok(q + o2)) continue;
-                                      uint64_t r = *reinterpret_cast<const volatile uint64_t*>(q + o2);
-                                      if (!r || (r & 7ULL) != 0 || !page_ok(r)) continue;
-                                      try_param_dat(r);
-                                      for (uint32_t o3 : kOff3) {
-                                          if (!page_ok(r + o3)) continue;
-                                          uint64_t s = *reinterpret_cast<const volatile uint64_t*>(r + o3);
-                                          if (!s || (s & 7ULL) != 0 || !page_ok(s)) continue;
-                                          try_param_dat(s);
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                      /* Perf #64: Scan resident pages of VirtualAlloc regions (and rw-p heap VMAs)
-                       * at 16-byte stride for Sekiro PARAM headers (format2D == 0x83/0x03 at +0x2d).
-                       * Sekiro 1.06 uses OffsetParamType (0x83), where paramType string lives at
-                       * dat + *(uint64_t*)(dat + 0x10) near the end of the buffer, not inline at +0x0c. */
-                      int mc_pages = 0;
-                      if (!got_obj || !got_lb || !got_dec || !got_lod) {
-                          std::vector<std::pair<uint64_t, uint64_t>> regions;
-                          regions.reserve(2560);
-                          static uint64_t vr_base[2048], vr_size[2048];
-                          int nvr = w64_get_vregs(vr_base, vr_size, 2048);
-                          for (int vi = 0; vi < nvr; vi++) {
-                              regions.push_back({vr_base[vi], vr_size[vi]});
-                          }
-                          /* Also include large writable VMAs >= 1MB in guest heap range (covers HeapAlloc) */
-                          for (const auto& v : vmas) {
-                              if (v.rw != 2) continue;
-                              uint64_t sz = v.hi - v.lo;
-                              if (sz < (1ULL << 20) || sz > (2048ULL << 20)) continue;
-                              if (v.lo < w64_image_base + w64_image_size) continue;
-                              bool dup = false;
-                              for (int vi = 0; vi < nvr; vi++) {
-                                  if (v.lo >= vr_base[vi] && v.hi <= vr_base[vi] + vr_size[vi]) { dup = true; break; }
-                              }
-                              if (!dup) regions.push_back({v.lo, sz});
-                          }
-                          std::vector<unsigned char> mc_vec;
-                          const size_t kMaxScanPages = 524288; /* cap at 2GB resident scan */
-                          for (size_t ri = 0; ri < regions.size() && mc_pages < (int)kMaxScanPages; ri++) {
-                              if (got_obj && got_lb && got_dec && got_lod) break;
-                              uint64_t base = regions[ri].first;
-                              uint64_t sz = regions[ri].second;
-                              if (sz < 0x10000ULL || sz > (4096ULL << 20)) continue;
-                              if ((base & 0xfffULL) != 0 || !page_rw(base) || !page_rw(base + sz - 1)) continue;
-                              size_t npg = (size_t)((sz + 4095ULL) >> 12);
-                              mc_vec.assign(npg, 0);
-                              if (mincore((void*)(uintptr_t)base, (size_t)sz, mc_vec.data()) != 0) continue;
-                              size_t pg = 0;
-                              while (pg < npg && mc_pages < (int)kMaxScanPages) {
-                                  if (!(mc_vec[pg] & 1u)) { pg++; continue; }
-                                  size_t run_start = pg;
-                                  while (pg < npg && (mc_vec[pg] & 1u) && (pg - run_start) < 512) pg++;
-                                  size_t run_pgs = pg - run_start;
-                                  mc_pages += (int)run_pgs;
-                                  const uint8_t* ptr = (const uint8_t*)(uintptr_t)(base + (uint64_t)run_start * 4096ULL);
-                                  size_t len = run_pgs * 4096ULL;
-                                  if (len < 0x80) continue;
-                                  size_t lim = len - 0x68;
-                                  for (size_t off = 0; off < lim; off += 16) {
-                                      uint32_t f2c;
-                                      std::memcpy(&f2c, ptr + off + 0x2c, 4);
-                                      /* bigEndian=0, format2D=0x83 or 0x03, format2E<=0x0f, paramdefFmt=0 */
-                                      if ((f2c & 0xff00ff7fu) == 0x00000300u && ((f2c >> 16) & 0xffu) <= 0x0fu) {
-                                          uint16_t rc;
-                                          std::memcpy(&rc, ptr + off + 0x0a, 2);
-                                          if (rc >= 1 && rc <= 50000) {
-                                              try_param_dat((uint64_t)(uintptr_t)(ptr + off));
-                                          }
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                      if (got_obj && got_lb && got_dec) spr_done = 2; /* all core params patched, no retry needed */
-                      w64_log_error("[perf64] SoloParamRepo scan done obj=%d lb=%d lbdd=%d(skip=%d) dec=%d lod=%d seen=%d samples=[%s,%s,%s] ptrs=%d mc_pg=%d",
-                                    got_obj, got_lb, got_lbdd, far_detail_off, got_dec, got_lod, param_seen,
-                                    sample_types[0], sample_types[1], sample_types[2], valid_ptrs, mc_pages);
-                      if (param_seen == 0) {
-                          for (int si = 0; si < spr_nrvas; si++) {
-                              uint64_t spr0 = *reinterpret_cast<volatile uint64_t*>(w64_image_base + spr_rvas[si]);
-                              char dbuf[384];
-                              int pos = snprintf(dbuf, sizeof(dbuf), "[perf61] spr[%d] rva=0x%llx val=0x%llx:",
-                                                 si, (unsigned long long)spr_rvas[si], (unsigned long long)spr0);
-                              if ((spr0 & 7ULL) == 0 && page_ok(spr0)) {
-                                  int shown = 0;
-                                  uint64_t kids[3] = {0, 0, 0};
-                                  int nkids = 0;
-                                  for (uint32_t off = 0; off < 0x200 && shown < 8; off += 8) {
-                                      if (!page_ok(spr0 + off)) break;
-                                      uint64_t v = *reinterpret_cast<const volatile uint64_t*>(spr0 + off);
-                                      if (v) {
-                                          pos += snprintf(dbuf + pos, sizeof(dbuf) - (size_t)pos, " +%#x=%#llx",
-                                                          off, (unsigned long long)v);
-                                          shown++;
-                                          if (off >= 0x40 && nkids < 3 && (v & 7ULL) == 0 && page_ok(v)) kids[nkids++] = v;
-                                      }
-                                  }
-                                  w64_log_error("%s", dbuf);
-                                  for (int ki = 0; ki < nkids; ki++) {
-                                      uint64_t kp = kids[ki];
-                                      char kbuf[384];
-                                      int kpos = snprintf(kbuf, sizeof(kbuf), "[perf61] spr[%d] kid[%d]=0x%llx:",
-                                                          si, ki, (unsigned long long)kp);
-                                      for (uint32_t ko = 0; ko < 0x90 && kpos < (int)sizeof(kbuf) - 24; ko += 8) {
-                                          if (!page_ok(kp + ko)) break;
-                                          uint64_t kv = *reinterpret_cast<const volatile uint64_t*>(kp + ko);
-                                          if (kv) kpos += snprintf(kbuf + kpos, sizeof(kbuf) - (size_t)kpos, " +%#x=%#llx",
-                                                                   ko, (unsigned long long)kv);
-                                      }
-                                      w64_log_error("%s", kbuf);
-                                  }
-                              } else {
-                                  w64_log_error("%s (unmapped)", dbuf);
-                              }
-                          }
-                      }
-                  }
-              }
+              /* Perf #65: SoloParamRepo RAM scanner removed after #64 stop-loss (seen=0 across 379k resident pages). */
           }
       } }
     return hr;

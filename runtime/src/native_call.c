@@ -267,16 +267,25 @@ static int w64_no_tess_srv_on(void) {
     if (v < 0) { const char *e = getenv("W64_D3D_NO_TESS_SRV"); v = (!e || e[0] != '0') ? 1 : 0; }
     return v;
 }
+static inline void w64_sc_inval_nonnull(uint64_t *arr, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (arr[i] != 0) arr[i] = ~0ull;
+    }
+}
 static void w64_flush_deferred_srv(uint64_t ctx, uint64_t srv_fn, uint64_t *arr, uint16_t *mask) {
     uint16_t m = *mask;
     if (!m || !srv_fn) { *mask = 0; return; }
     *mask = 0;
+    uint64_t tmp[16];
+    for (uint32_t k = 0; k < 16; k++) {
+        tmp[k] = (arr[k] == ~0ull) ? 0ull : arr[k];
+    }
     uint32_t i = 0;
     while (i < 16) {
         if (!(m & (1u << i))) { i++; continue; }
         uint32_t j = i + 1;
         while (j < 16 && (m & (1u << j))) j++;
-        ((ncall4_t)(uintptr_t)srv_fn)(ctx, i, j - i, (uint64_t)(uintptr_t)&arr[i]);
+        ((ncall4_t)(uintptr_t)srv_fn)(ctx, i, j - i, (uint64_t)(uintptr_t)&tmp[i]);
         i = j;
     }
 }
@@ -728,10 +737,15 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
             } else {
                 sc->om_cnt = ~0u;
             }
-            /* D3D11 hazard rule: binding RTV/DSV auto-unbinds aliasing SRVs. */
-            memset(sc->ps_srv, 0xff, sizeof(sc->ps_srv));
-            memset(sc->vs_srv, 0xff, sizeof(sc->vs_srv));
-            memset(sc->cs_srv, 0xff, sizeof(sc->cs_srv)); memset(sc->gs_srv, 0xff, sizeof(sc->gs_srv)); memset(sc->hs_srv, 0xff, sizeof(sc->hs_srv)); memset(sc->ds_srv, 0xff, sizeof(sc->ds_srv));
+            /* D3D11 hazard rule: binding RTV/DSV auto-unbinds aliasing non-NULL SRVs (NULL slots stay NULL). */
+            w64_sc_inval_nonnull(sc->ps_srv, 32);
+            w64_sc_inval_nonnull(sc->vs_srv, 16);
+            w64_sc_inval_nonnull(sc->cs_srv, 16);
+            w64_sc_inval_nonnull(sc->gs_srv, 16);
+            w64_sc_inval_nonnull(sc->hs_srv, 16);
+            w64_sc_inval_nonnull(sc->ds_srv, 16);
+            sc->ds_srv_mask = 0;
+            sc->hs_srv_mask = 0;
             break;
         }
 
@@ -928,13 +942,23 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         } else if (t_nc.sc.valid && t_nc.sc.ctx == r[1]) {
             if (kind == NK_STATE_OMRT_UAV) {
                 t_nc.sc.om_cnt = ~0u;
-                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
-                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
+                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                t_nc.sc.ds_srv_mask = 0;
+                t_nc.sc.hs_srv_mask = 0;
             } else if (kind == NK_STATE_CSUAV) {
-                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
-                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
+                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                t_nc.sc.ds_srv_mask = 0;
+                t_nc.sc.hs_srv_mask = 0;
             }
         }
         t_nc.sc.miss[kind]++;
@@ -1014,13 +1038,23 @@ void w64_native_call(CPU *c, uint64_t fn)
         } else if (t_nc.sc.valid && t_nc.sc.ctx == c->rcx) {
             if (kind == NK_STATE_OMRT_UAV) {
                 t_nc.sc.om_cnt = ~0u;
-                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
-                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
+                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                t_nc.sc.ds_srv_mask = 0;
+                t_nc.sc.hs_srv_mask = 0;
             } else if (kind == NK_STATE_CSUAV) {
-                memset(t_nc.sc.ps_srv, 0xff, sizeof(t_nc.sc.ps_srv));
-                memset(t_nc.sc.vs_srv, 0xff, sizeof(t_nc.sc.vs_srv));
-                memset(t_nc.sc.cs_srv, 0xff, sizeof(t_nc.sc.cs_srv)); memset(t_nc.sc.gs_srv, 0xff, sizeof(t_nc.sc.gs_srv)); memset(t_nc.sc.hs_srv, 0xff, sizeof(t_nc.sc.hs_srv)); memset(t_nc.sc.ds_srv, 0xff, sizeof(t_nc.sc.ds_srv));
+                w64_sc_inval_nonnull(t_nc.sc.ps_srv, 32);
+                w64_sc_inval_nonnull(t_nc.sc.vs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.cs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.gs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.hs_srv, 16);
+                w64_sc_inval_nonnull(t_nc.sc.ds_srv, 16);
+                t_nc.sc.ds_srv_mask = 0;
+                t_nc.sc.hs_srv_mask = 0;
             }
         }
         t_nc.sc.miss[kind]++;

@@ -1217,6 +1217,9 @@ pub struct DecodedFunction {
     pub block_starts: BTreeSet<u64>,
     /// Non-writable PE section `[lo, hi)` ranges from the owning image.
     pub ro_ranges: Vec<(u64, u64)>,
+    /// Perf #65: tiny straight-line leaf callees (1..=10 non-RSP instructions + plain RET)
+    /// decoded once per target so `lower.rs` can inline them at direct `call` sites.
+    pub inline_leaves: BTreeMap<u64, Vec<Instruction>>,
 }
 
 /// Decode a bounded CFG starting at `entry` using `iced-x86`.
@@ -1350,6 +1353,109 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
         return Err(format!("failed to decode entry instruction at 0x{entry:x}"));
     }
 
+    let mut inline_leaves: BTreeMap<u64, Vec<Instruction>> = BTreeMap::new();
+    if stop_pc == 0 {
+        const HLE_SKIP: &[u64] = &[
+            // HLE native ARM64 hooks
+            0x140142680, 0x1401426e0,
+            0x14237a000, 0x14237a230, 0x14237ae30,
+            0x14238522c, 0x142391cf4,
+            0x1423a2940, 0x1423a2c00, 0x1423a38c8,
+            // Dynamic gfx-patch functions (must never be frozen into callers across launches)
+            0x1401aa91c,
+            0x140205bf0, 0x140274670, 0x14027fb00, 0x14037abd0, 0x14037ae40,
+            0x140f7d920, 0x140f7d950, 0x140f7d9b0, 0x140f7d9f0, 0x140f7da00,
+            0x140f7da50, 0x140f7da60, 0x140f7da80, 0x140f7dae0, 0x140f80720, 0x140f807b0,
+            0x140f8c5a0, 0x140fa8160, 0x140fabe00, 0x140fb1a80,
+            0x141046d10,
+        ];
+        for ins in instructions.values() {
+            if inline_leaves.len() >= 16 {
+                break;
+            }
+            if ins.mnemonic() != Mnemonic::Call
+                || !matches!(
+                    ins.op0_kind(),
+                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+                )
+            {
+                continue;
+            }
+            let t = ins.near_branch_target();
+            if t == entry
+                || !(0x14000_0000..0x18000_0000).contains(&t)
+                || !pe.contains_code(t)
+                || inline_leaves.contains_key(&t)
+                || HLE_SKIP.contains(&t)
+            {
+                continue;
+            }
+            let mut leaf_pc = t;
+            let mut body: Vec<Instruction> = Vec::with_capacity(10);
+            let mut ok = false;
+            for _ in 0..11 {
+                let Some(lbytes) = pe.slice_from(leaf_pc, 15) else { break };
+                let mut ldec = Decoder::with_ip(64, lbytes, leaf_pc, DecoderOptions::NONE);
+                let lins = ldec.decode();
+                if lins.is_invalid() || lins.len() == 0 {
+                    break;
+                }
+                let lm = lins.mnemonic();
+                if lm == Mnemonic::Ret && lins.op_count() == 0 {
+                    ok = !body.is_empty();
+                    break;
+                }
+                if lins.flow_control() != FlowControl::Next
+                    || lins.has_lock_prefix()
+                    || lins.has_rep_prefix()
+                    || lins.has_repe_prefix()
+                    || lins.has_repne_prefix()
+                    || matches!(
+                        lm,
+                        Mnemonic::Div
+                            | Mnemonic::Idiv
+                            | Mnemonic::Xchg
+                            | Mnemonic::Xadd
+                            | Mnemonic::Cmpxchg
+                            | Mnemonic::Cmpxchg16b
+                            | Mnemonic::Push
+                            | Mnemonic::Pop
+                            | Mnemonic::Pushfq
+                            | Mnemonic::Popfq
+                            | Mnemonic::Enter
+                            | Mnemonic::Leave
+                            | Mnemonic::Rdtsc
+                            | Mnemonic::Rdtscp
+                            | Mnemonic::Cpuid
+                            | Mnemonic::Syscall
+                            | Mnemonic::Sysenter
+                            | Mnemonic::Int
+                            | Mnemonic::Int3
+                            | Mnemonic::Ud2
+                    )
+                {
+                    break;
+                }
+                let is_sp = |r: Register| matches!(r, Register::RSP | Register::ESP | Register::SP | Register::SPL);
+                let mut touches_sp = is_sp(lins.memory_base()) || is_sp(lins.memory_index());
+                for op in 0..lins.op_count() {
+                    if lins.op_kind(op) == OpKind::Register && is_sp(lins.op_register(op)) {
+                        touches_sp = true;
+                        break;
+                    }
+                }
+                if touches_sp {
+                    break;
+                }
+                body.push(lins);
+                leaf_pc = lins.next_ip();
+            }
+            if ok {
+                inline_leaves.insert(t, body);
+            }
+        }
+    }
+
     Ok(DecodedFunction {
         entry,
         bound_lo,
@@ -1357,6 +1463,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
         instructions,
         block_starts,
         ro_ranges: pe.ro_ranges.clone(),
+        inline_leaves,
     })
 }
 

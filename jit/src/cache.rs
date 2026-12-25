@@ -21,7 +21,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 24;
+pub const CACHE_VERSION: u32 = 25;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;

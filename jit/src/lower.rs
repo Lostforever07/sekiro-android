@@ -20,7 +20,7 @@ use iced_x86::{
     FlowControl, Formatter, Instruction, InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess,
     OpKind, Register, RflagsBits,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -85,7 +85,8 @@ fn compute_function_usage(
     let mut writes_flags = false;
     let mut writes_df = false;
 
-    for (&pc, ins) in &decoded.instructions {
+    let extra_leaves = decoded.inline_leaves.values().flat_map(|v| v.iter().map(|i| (0u64, i)));
+    for (pc, ins) in decoded.instructions.iter().map(|(&p, i)| (p, i)).chain(extra_leaves) {
         let info = factory.info(ins);
         for ur in info.used_registers() {
             if let Some((idx, _, _)) = gpr_info(ur.register()) {
@@ -744,7 +745,10 @@ fn compute_post_call_live_regs(
 
     // Per-instruction transfer: returns (reads_g, kills_g, reads_x, kills_x, is_call, is_barrier)
     let mut insn_info = |pc: u64, ins: &Instruction| -> (u16, u16, u16, u16, bool, bool) {
-        if is_reg_barrier(pc, ins) {
+        if is_reg_barrier(pc, ins)
+            || (ins.flow_control() == FlowControl::Call
+                && decoded.inline_leaves.contains_key(&ins.near_branch_target()))
+        {
             return (all_g, 0, all_x, 0, false, true);
         }
         let is_call = matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
@@ -1512,6 +1516,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) cur_blk_dirty_store: bool,
     pub(crate) pending_dirty_blocks: HashSet<u64>,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
+    pub(crate) inline_leaves: BTreeMap<u64, Vec<Instruction>>,
     pub(crate) cur_live_flags: u32,
     pub(crate) cur_post_call_gprs: u16,
     pub(crate) cur_post_call_xmms: u16,
@@ -3788,7 +3793,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
                     if self.identity_mem && (0x14000_0000..0x18000_0000).contains(&t) {
-                        self.emit_call_direct_linked(t, next_pc);
+                        if let Some(leaf_insns) = self.inline_leaves.get(&t).cloned() {
+                            let saved_live = self.cur_live_flags;
+                            self.cur_live_flags = ALL_ARITH_FLAGS;
+                            for leaf_ins in &leaf_insns {
+                                if self.lower_insn(leaf_ins, 0)? {
+                                    self.cur_live_flags = saved_live;
+                                    return Ok(true);
+                                }
+                            }
+                            self.cur_live_flags = saved_live;
+                        } else {
+                            self.emit_call_direct_linked(t, next_pc);
+                        }
                     } else {
                         let tv = self.b.ins().iconst(types::I64, t as i64);
                         self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
@@ -4790,6 +4807,7 @@ pub fn compile_function_for_isa_with_tso(
             cur_blk_dirty_store: false,
             pending_dirty_blocks: HashSet::new(),
             ro_ranges: decoded.ro_ranges.clone(),
+            inline_leaves: decoded.inline_leaves.clone(),
             cur_live_flags: ALL_ARITH_FLAGS,
             cur_post_call_gprs: usage.used_gprs,
             cur_post_call_xmms: usage.used_xmms,
@@ -5076,6 +5094,7 @@ mod tests {
             instructions,
             block_starts,
             ro_ranges: Vec::new(),
+            inline_leaves: BTreeMap::new(),
         }
     }
 
