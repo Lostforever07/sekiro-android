@@ -970,7 +970,8 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             if (!key) return 0; /* first call of this method: classify on full path */
         }
     }
-    /* Perf #70a: dedicated hot paths for Sekiro's #1 (PSSRV ~5.9k/f) and #2 (UpdSub ~4.8k/f) D3D11 calls. */
+    /* Perf #70a + #71: dedicated inline fast paths for Sekiro's hottest D3D11 calls
+     * (PSSRV, UpdSub, VSCB, PSCB, VSSRV, PS, VS). Killswitch for #71 additions: W64_FAST_D3D71=0. */
     if (__builtin_expect(kind == NK_STATE_PSSRV, 0)) {
         uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
         if (__builtin_expect(num == 1 && slot < 32 && t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
@@ -1000,6 +1001,78 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38));
         r[4] = sp + 8;
         return 1;
+    }
+    {
+        static int s_fast71 = -1;
+        if (__builtin_expect(s_fast71 < 0, 0)) {
+            const char *e71 = getenv("W64_FAST_D3D71");
+            s_fast71 = (!e71 || e71[0] != '0') ? 1 : 0;
+        }
+        if (__builtin_expect(s_fast71 && (kind == NK_STATE_VSCB || kind == NK_STATE_PSCB ||
+                                          kind == NK_STATE_VSSRV || kind == NK_STATE_PS || kind == NK_STATE_VS), 0)) {
+            int ctx_ok = t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
+                         t_nc.sc.epoch == atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed);
+            if (__builtin_expect(ctx_ok, 1)) {
+                if (kind == NK_STATE_VSCB || kind == NK_STATE_PSCB) {
+                    uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
+                    if (__builtin_expect(num == 1 && slot < 14, 1)) {
+                        uint64_t *arr = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb : t_nc.sc.ps_cb;
+                        uint32_t *offs = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb_off : t_nc.sc.ps_cb_off;
+                        uint32_t *cnts = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb_cnt : t_nc.sc.ps_cb_cnt;
+                        uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                        t_nc.sc.total++;
+                        if (arr[slot] == v && offs[slot] == 0 && cnts[slot] == 0) {
+                            t_nc.sc.hits++;
+                            r[0] = 0;
+                            r[4] += 8;
+                            return 1;
+                        }
+                        arr[slot] = v;
+                        offs[slot] = 0;
+                        cnts[slot] = 0;
+                        t_nc.sc.miss[kind]++;
+                        r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                        r[4] += 8;
+                        return 1;
+                    }
+                } else if (kind == NK_STATE_VSSRV) {
+                    uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
+                    if (__builtin_expect(num == 1 && slot < 16, 1)) {
+                        uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                        t_nc.sc.total++;
+                        if (t_nc.sc.vs_srv[slot] == v) {
+                            t_nc.sc.hits++;
+                            r[0] = 0;
+                            r[4] += 8;
+                            return 1;
+                        }
+                        t_nc.sc.vs_srv[slot] = v;
+                        t_nc.sc.miss[NK_STATE_VSSRV]++;
+                        r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                        r[4] += 8;
+                        return 1;
+                    }
+                } else if (__builtin_expect((uint32_t)r[9] == 0, 1)) {
+                    /* NK_STATE_PS / NK_STATE_VS with NumClassInstances == 0 */
+                    uint64_t *slot_p = (kind == NK_STATE_PS) ? &t_nc.sc.ps : &t_nc.sc.vs;
+                    t_nc.sc.total++;
+                    if (*slot_p == r[2]) {
+                        t_nc.sc.hits++;
+                        r[0] = 0;
+                        r[4] += 8;
+                        return 1;
+                    }
+                    *slot_p = r[2];
+                    t_nc.sc.miss[kind]++;
+                    r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                    r[4] += 8;
+                    return 1;
+                }
+            }
+            w64_d3d_state_call(&t_nc.sc, kind, r[1], r[2], r[8], r[9], fn, &r[0]);
+            r[4] += 8;
+            return 1;
+        }
     }
     if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
         t_nc.sc.miss[kind]++;
