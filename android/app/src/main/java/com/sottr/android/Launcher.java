@@ -213,8 +213,11 @@ public class Launcher extends Activity {
     @SuppressWarnings("unchecked")
     private final List<RowButton>[] screenRows = new List[]{
             new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
-            new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
-    private final int[] selectedRows = new int[6];
+            new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
+            new ArrayList<>()};
+    private final int[] selectedRows = new int[7];
+    private LinearLayout modsListCard;
+    private TextView modsStatusBanner;
     private final List<Runnable> chipRefreshes = new ArrayList<>();
     private View homeVignette, innerBackdrop;
     private int fullScreenW, fullScreenH;
@@ -630,6 +633,7 @@ public class Launcher extends Activity {
             modsBtn.setRow("Mod Loader", ModManager.summaryText(this, p),
                     "Sekiro Mod Engine (.zip/.rar/.7z or folder import)");
         }
+        refreshModsPage();
     }
 
     private void updateJitCacheButton() {
@@ -865,7 +869,7 @@ public class Launcher extends Activity {
     private static final int CYAN = Color.rgb(242, 236, 224);
     private static final int CREAM = Color.rgb(243, 236, 222);
     private static final int CREAM_DIM = Color.rgb(196, 186, 172);
-    private static final int SCREEN_HOME = 0, SCREEN_GRAPHICS = 1, SCREEN_EFFECTS = 2, SCREEN_PERFORMANCE = 3, SCREEN_CONTROLS = 4, SCREEN_OPTIONS = 5;
+    private static final int SCREEN_HOME = 0, SCREEN_GRAPHICS = 1, SCREEN_EFFECTS = 2, SCREEN_PERFORMANCE = 3, SCREEN_CONTROLS = 4, SCREEN_OPTIONS = 5, SCREEN_MODS = 6;
 
     /** Design units: the approved art is 1280 px tall, so every launcher
      *  measurement scales from the real display height. */
@@ -1438,7 +1442,7 @@ public class Launcher extends Activity {
             showScreen(dir > 0 ? SCREEN_GRAPHICS : SCREEN_OPTIONS);
             return;
         }
-        int next = SCREEN_GRAPHICS + ((currentScreen - SCREEN_GRAPHICS + dir + 5) % 5);
+        int next = SCREEN_GRAPHICS + ((currentScreen - SCREEN_GRAPHICS + dir + 6) % 6);
         showScreen(next);
     }
 
@@ -1540,8 +1544,8 @@ public class Launcher extends Activity {
         innerBackdrop.setVisibility(View.GONE);
         place(root, innerBackdrop, 0, 0, screenW, screenH);
 
-        screenRoots = new View[6];
-        screenScrolls = new ScrollView[6];
+        screenRoots = new View[7];
+        screenScrolls = new ScrollView[7];
 
         // ---- Real actions/settings (same prefs as before) ----
         importBtn = featureButton(0, v -> pickFolder());
@@ -2339,6 +2343,55 @@ public class Launcher extends Activity {
         screenRoots[SCREEN_OPTIONS] = options;
         place(root, options, 0, 0, screenW, screenH);
 
+        // ---- MODS: Dedicated Sekiro Obsidian + Antique Gold Mod Manager ----
+        LinearLayout modsPage = new LinearLayout(this);
+        modsPage.setOrientation(LinearLayout.VERTICAL);
+        modsPage.setPadding(0, u(6), 0, u(28));
+
+        modsStatusBanner = uiText(25, Color.rgb(230, 198, 122));
+        modsStatusBanner.setPadding(u(26), u(16), u(26), u(16));
+        modsStatusBanner.setBackground(rounded(Color.argb(232, 18, 28, 25), Color.argb(115, 230, 198, 122), 14));
+        LinearLayout.LayoutParams mbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mbLp.bottomMargin = u(18);
+        modsPage.addView(modsStatusBanner, mbLp);
+
+        LinearLayout modActions = new LinearLayout(this);
+        modActions.setOrientation(LinearLayout.HORIZONTAL);
+        modActions.setBaselineAligned(false);
+        LinearLayout.LayoutParams maLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        maLp.bottomMargin = u(20);
+
+        TextView importArcBtn = uiText(24, Color.rgb(246, 224, 166));
+        importArcBtn.setText("+ IMPORT ARCHIVE (.zip / .rar / .7z)");
+        importArcBtn.setTypeface(uiFont, Typeface.BOLD);
+        importArcBtn.setGravity(Gravity.CENTER);
+        importArcBtn.setPadding(u(20), u(18), u(20), u(18));
+        importArcBtn.setBackground(rounded(Color.argb(235, 44, 34, 18), Color.argb(200, 230, 198, 122), 14));
+        importArcBtn.setOnClickListener(v -> pickMod());
+        LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b1Lp.rightMargin = u(14);
+        modActions.addView(importArcBtn, b1Lp);
+
+        TextView importDirBtn = uiText(24, CREAM);
+        importDirBtn.setText("+ IMPORT MOD FOLDER");
+        importDirBtn.setTypeface(uiFont, Typeface.BOLD);
+        importDirBtn.setGravity(Gravity.CENTER);
+        importDirBtn.setPadding(u(20), u(18), u(20), u(18));
+        importDirBtn.setBackground(rounded(Color.argb(235, 20, 32, 29), Color.argb(145, 186, 172, 134), 14));
+        importDirBtn.setOnClickListener(v -> pickModFolder());
+        LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        modActions.addView(importDirBtn, b2Lp);
+        modsPage.addView(modActions, maLp);
+
+        modsListCard = makeDarkCard(modsPage, "INSTALLED MODS");
+        refreshModsPage();
+
+        FrameLayout modsScreen = innerScreen(SCREEN_MODS, modsPage, screenH, "MODS");
+        screenRoots[SCREEN_MODS] = modsScreen;
+        place(root, modsScreen, 0, 0, screenW, screenH);
+
         footer = new FooterView();
         place(root, footer, contentX, u(1092), contentW, u(104));
 
@@ -2694,78 +2747,160 @@ public class Launcher extends Activity {
     }
 
     private void showModsDialog() {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        java.util.List<ModManager.ModEntry> list = ModManager.list(this, p);
-        java.util.List<String> labels = new java.util.ArrayList<>();
-        java.util.List<String> vals = new java.util.ArrayList<>();
-        for (int i = 0; i < list.size(); i++) {
-            ModManager.ModEntry m = list.get(i);
-            String tag = m.enabled ? "[ON] " : "[OFF] ";
-            labels.add((i + 1) + ". " + tag + m.name + " (" + m.fileCount + " files)");
-            vals.add("mod:" + m.id);
-        }
-        labels.add("+ Import archive (.zip / .rar / .7z)...");
-        vals.add("__import_arc__");
-        labels.add("+ Import mod folder...");
-        vals.add("__import_dir__");
-        String title = list.isEmpty()
-                ? "Mod Loader (import .zip/.rar/.7z or folder)"
-                : "Mod Loader (tap a mod to toggle/reorder/delete)";
-        showRadioDialog(title, labels.toArray(new String[0]), vals.toArray(new String[0]), "",
-            val -> {
-                if ("__import_arc__".equals(val)) {
-                    pickMod();
-                } else if ("__import_dir__".equals(val)) {
-                    pickModFolder();
-                } else if (val != null && val.startsWith("mod:")) {
-                    String modId = val.substring(4);
-                    showSingleModActions(modId);
-                }
-            });
+        refreshModsPage();
+        showScreen(SCREEN_MODS);
     }
 
-    private void showSingleModActions(String modId) {
+    private void refreshModsPage() {
+        if (modsListCard == null || modsStatusBanner == null) return;
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         java.util.List<ModManager.ModEntry> list = ModManager.list(this, p);
-        ModManager.ModEntry target = null;
-        int idx = -1;
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id.equals(modId)) { target = list.get(i); idx = i; break; }
+        int active = 0;
+        for (ModManager.ModEntry m : list) if (m.enabled) active++;
+        if (list.isEmpty()) {
+            modsStatusBanner.setText("Mod Engine:  No mods installed  -  Top mod has highest priority");
+        } else {
+            modsStatusBanner.setText("Mod Engine:  " + active + " active / " + list.size()
+                    + " installed  -  Top mod has highest priority");
         }
-        if (target == null) { showModsDialog(); return; }
-        final ModManager.ModEntry m = target;
-        java.util.List<String> labels = new java.util.ArrayList<>();
-        java.util.List<String> vals = new java.util.ArrayList<>();
-        labels.add(m.enabled ? "Disable mod" : "Enable mod");
-        vals.add("toggle");
-        if (idx > 0) { labels.add("Move up (higher priority)"); vals.add("up"); }
-        if (idx < list.size() - 1) { labels.add("Move down (lower priority)"); vals.add("down"); }
-        labels.add("Delete mod");
-        vals.add("delete");
-        labels.add("< Back to mods list");
-        vals.add("back");
-        showRadioDialog(m.name + " (" + m.fileCount + " files)",
-            labels.toArray(new String[0]), vals.toArray(new String[0]), "",
-            act -> {
-                if ("toggle".equals(act)) {
-                    ModManager.setEnabled(p, m.id, !m.enabled);
-                    updateModsButton();
-                    showModsDialog();
-                } else if ("up".equals(act)) {
-                    ModManager.move(this, p, m.id, -1);
-                    showModsDialog();
-                } else if ("down".equals(act)) {
-                    ModManager.move(this, p, m.id, 1);
-                    showModsDialog();
-                } else if ("delete".equals(act)) {
-                    ModManager.remove(this, p, m.id);
-                    updateModsButton();
-                    showStatus("Deleted mod: " + m.name);
-                    showModsDialog();
-                } else if ("back".equals(act)) {
-                    showModsDialog();
-                }
+
+        modsListCard.removeAllViews();
+        if (list.isEmpty()) {
+            TextView empty = uiText(24, CREAM_DIM);
+            empty.setText("No mods installed yet.\nTap '+ IMPORT ARCHIVE' (.zip, .rar, .7z) or '+ IMPORT MOD FOLDER' above.");
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(u(24), u(34), u(24), u(34));
+            modsListCard.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+
+        for (int i = 0; i < list.size(); i++) {
+            final ModManager.ModEntry m = list.get(i);
+            final int idx = i;
+            if (i > 0) {
+                View div = new View(this);
+                div.setBackgroundColor(Color.argb(55, 166, 179, 172));
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+                dlp.leftMargin = u(16);
+                dlp.rightMargin = u(16);
+                modsListCard.addView(div, dlp);
+            }
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(u(18), u(16), u(18), u(16));
+
+            TextView rank = uiText(24, m.enabled ? Color.rgb(230, 198, 122) : Color.rgb(122, 130, 126));
+            rank.setText("#" + (i + 1));
+            rank.setTypeface(uiFont, Typeface.BOLD);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(u(54), ViewGroup.LayoutParams.WRAP_CONTENT);
+            row.addView(rank, rLp);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            TextView title = uiText(26, m.enabled ? CREAM : Color.rgb(142, 148, 144));
+            title.setText(m.name);
+            title.setTypeface(uiFont, Typeface.BOLD);
+            title.setSingleLine(true);
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            info.addView(title);
+
+            TextView sub = uiText(20, m.enabled ? Color.rgb(154, 214, 166) : Color.rgb(138, 144, 140));
+            sub.setText(m.fileCount + (m.fileCount == 1 ? " file  -  " : " files  -  ")
+                    + (m.enabled ? "Active" : "Disabled"));
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            subLp.topMargin = u(4);
+            info.addView(sub, subLp);
+
+            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            infoLp.rightMargin = u(14);
+            row.addView(info, infoLp);
+
+            // 1-tap ON/OFF toggle pill
+            TextView toggleBtn = uiText(21, m.enabled ? Color.rgb(206, 250, 218) : Color.rgb(172, 178, 174));
+            toggleBtn.setText(m.enabled ? "ON" : "OFF");
+            toggleBtn.setTypeface(uiFont, Typeface.BOLD);
+            toggleBtn.setGravity(Gravity.CENTER);
+            toggleBtn.setPadding(u(20), u(10), u(20), u(10));
+            toggleBtn.setBackground(m.enabled
+                    ? rounded(Color.argb(230, 26, 76, 48), Color.argb(210, 114, 212, 146), 10)
+                    : rounded(Color.argb(220, 32, 38, 36), Color.argb(130, 130, 140, 136), 10));
+            toggleBtn.setOnClickListener(v -> {
+                ModManager.setEnabled(p, m.id, !m.enabled);
+                updateModsButton();
             });
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(u(88), ViewGroup.LayoutParams.WRAP_CONTENT);
+            tLp.rightMargin = u(10);
+            row.addView(toggleBtn, tLp);
+
+            // Priority UP button
+            boolean canUp = idx > 0;
+            TextView upBtn = uiText(21, canUp ? CREAM : Color.rgb(92, 98, 95));
+            upBtn.setText("^");
+            upBtn.setTypeface(uiFont, Typeface.BOLD);
+            upBtn.setGravity(Gravity.CENTER);
+            upBtn.setPadding(u(14), u(10), u(14), u(10));
+            upBtn.setBackground(rounded(
+                    canUp ? Color.argb(220, 26, 38, 34) : Color.argb(140, 22, 28, 26),
+                    canUp ? Color.argb(140, 180, 166, 126) : Color.argb(60, 100, 108, 104), 10));
+            if (canUp) {
+                upBtn.setOnClickListener(v -> {
+                    ModManager.move(this, p, m.id, -1);
+                    refreshModsPage();
+                });
+            }
+            LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(u(58), ViewGroup.LayoutParams.WRAP_CONTENT);
+            uLp.rightMargin = u(8);
+            row.addView(upBtn, uLp);
+
+            // Priority DOWN button
+            boolean canDown = idx < list.size() - 1;
+            TextView dnBtn = uiText(21, canDown ? CREAM : Color.rgb(92, 98, 95));
+            dnBtn.setText("v");
+            dnBtn.setTypeface(uiFont, Typeface.BOLD);
+            dnBtn.setGravity(Gravity.CENTER);
+            dnBtn.setPadding(u(14), u(10), u(14), u(10));
+            dnBtn.setBackground(rounded(
+                    canDown ? Color.argb(220, 26, 38, 34) : Color.argb(140, 22, 28, 26),
+                    canDown ? Color.argb(140, 180, 166, 126) : Color.argb(60, 100, 108, 104), 10));
+            if (canDown) {
+                dnBtn.setOnClickListener(v -> {
+                    ModManager.move(this, p, m.id, 1);
+                    refreshModsPage();
+                });
+            }
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(u(58), ViewGroup.LayoutParams.WRAP_CONTENT);
+            dLp.rightMargin = u(10);
+            row.addView(dnBtn, dLp);
+
+            // Delete button with clean confirmation
+            TextView delBtn = uiText(21, Color.rgb(255, 198, 192));
+            delBtn.setText("X");
+            delBtn.setTypeface(uiFont, Typeface.BOLD);
+            delBtn.setGravity(Gravity.CENTER);
+            delBtn.setPadding(u(14), u(10), u(14), u(10));
+            delBtn.setBackground(rounded(Color.argb(225, 76, 26, 22), Color.argb(190, 220, 96, 86), 10));
+            delBtn.setOnClickListener(v -> showRadioDialog(
+                    "Delete mod: " + m.name + "?",
+                    new String[]{"Delete permanently", "Keep mod"},
+                    new String[]{"yes", "no"},
+                    "",
+                    choice -> {
+                        if ("yes".equals(choice)) {
+                            ModManager.remove(this, p, m.id);
+                            updateModsButton();
+                            showStatus("Deleted mod: " + m.name);
+                        }
+                    }));
+            row.addView(delBtn, new LinearLayout.LayoutParams(u(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            modsListCard.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
     }
 
     private void pickMod() {

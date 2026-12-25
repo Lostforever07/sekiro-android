@@ -8,8 +8,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 
-import com.github.junrar.Archive;
-import com.github.junrar.rarfile.FileHeader;
+import be.stef.rar.RarArchive;
 
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
@@ -19,7 +18,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -280,12 +281,9 @@ final class ModManager {
                 && (hdr[3] & 0xFF) == 0xAF && hdr[4] == 0x27 && hdr[5] == 0x1C) {
             return FMT_7Z;
         }
-        if (n >= 8 && hdr[0] == 0x52 && hdr[1] == 0x61 && hdr[2] == 0x72 && hdr[3] == 0x21
-                && hdr[4] == 0x1A && hdr[5] == 0x07 && hdr[6] == 0x01 && hdr[7] == 0x00) {
-            throw new IllegalArgumentException("RAR5 archive: extract with ZArchiver then use '+ Import mod folder...'");
-        }
         if (n >= 7 && hdr[0] == 0x52 && hdr[1] == 0x61 && hdr[2] == 0x72 && hdr[3] == 0x21
-                && hdr[4] == 0x1A && hdr[5] == 0x07 && hdr[6] == 0x00) {
+                && hdr[4] == 0x1A && hdr[5] == 0x07
+                && (hdr[6] == 0x00 || (n >= 8 && hdr[6] == 0x01 && hdr[7] == 0x00))) {
             return FMT_RAR;
         }
         String low = displayName != null ? displayName.toLowerCase(Locale.ROOT) : "";
@@ -507,10 +505,15 @@ final class ModManager {
 
     private static List<String> listRarPaths(File rarFile) throws Exception {
         List<String> paths = new ArrayList<>();
-        try (Archive arc = new Archive(rarFile)) {
-            for (FileHeader fh : arc.getFileHeaders()) {
-                if (fh.isDirectory()) continue;
-                String n = cleanEntryPath(fh.getFileName());
+        try (SeekableByteChannel ch = Files.newByteChannel(rarFile.toPath())) {
+            RarArchive arc = RarArchive.open(ch, null);
+            arc.setMaxDictionarySize(128L * 1024 * 1024);
+            if (arc.areHeadersLocked()) {
+                throw new IllegalArgumentException("Password-protected RAR archive is not supported");
+            }
+            for (RarArchive.Entry entry : arc.getEntries()) {
+                if (entry.isDirectory()) continue;
+                String n = cleanEntryPath(entry.getName());
                 if (n != null) paths.add(n);
             }
         }
@@ -571,10 +574,15 @@ final class ModManager {
     private static int extractRar(File rarFile, File dstDir, String stripPrefix) throws Exception {
         int extracted = 0;
         String canonRoot = dstDir.getCanonicalPath() + File.separator;
-        try (Archive arc = new Archive(rarFile)) {
-            for (FileHeader fh : arc.getFileHeaders()) {
-                if (fh.isDirectory()) continue;
-                String n = cleanEntryPath(fh.getFileName());
+        try (SeekableByteChannel ch = Files.newByteChannel(rarFile.toPath())) {
+            RarArchive arc = RarArchive.open(ch, null);
+            arc.setMaxDictionarySize(128L * 1024 * 1024);
+            if (arc.areHeadersLocked()) {
+                throw new IllegalArgumentException("Password-protected RAR archive is not supported");
+            }
+            for (RarArchive.Entry entry : arc.getEntries()) {
+                if (entry.isDirectory()) continue;
+                String n = cleanEntryPath(entry.getName());
                 String rel = n != null ? normalizeRelTarget(n, stripPrefix) : null;
                 if (rel == null) continue;
                 File outFile = new File(dstDir, rel);
@@ -582,7 +590,10 @@ final class ModManager {
                 File parent = outFile.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    arc.extractFile(fh, fos);
+                    arc.extract(entry, fos);
+                } catch (Exception e) {
+                    if (outFile.exists()) outFile.delete();
+                    throw e;
                 }
                 extracted++;
             }
