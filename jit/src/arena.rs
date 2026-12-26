@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 20; // 1,048,576 slots (~16 MiB, 46% load for 486k Sekiro AOT functions)
+const CACHE_SLOTS: usize = 1 << 22; // 4,194,304 slots (~64 MiB VA, ~11% load for 461k Sekiro AOT functions)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const L1_SLOTS: usize = 8192; // 128 KiB per-thread direct-mapped cache (matches code-l1=8192, lower L1d/L2 pressure)
 const L1_MASK: usize = L1_SLOTS - 1;
@@ -68,7 +68,7 @@ impl CodeTable {
 
     #[inline(always)]
     fn hash(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 44) as usize & CACHE_MASK
+        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 42) as usize & CACHE_MASK
     }
 
     #[inline(always)]
@@ -79,7 +79,7 @@ impl CodeTable {
     #[inline(always)]
     fn unpack(raw: usize) -> (SeNtFn64, bool) {
         let has_eh = (raw & 1) != 0;
-        let func: SeNtFn64 = unsafe { core::mem::transmute(raw & !1usize) };
+        let func: SeNtFn64 = unsafe { core::mem::transmute(raw & !3usize) };
         (func, has_eh)
     }
 
@@ -182,7 +182,13 @@ impl CodeTable {
     }
 
     pub fn insert_tagged(&self, target: u64, func: SeNtFn64, has_eh: bool) {
-        let raw = (func as usize) | (has_eh as usize);
+        self.insert_tagged_ex(target, func, has_eh, false);
+    }
+
+    /// Perf #77: bit 0 = has_eh, bit 1 = has_fast_abi (compiled ARM64 fast_body at +16;
+    /// NEVER set for Rust HLE hooks).
+    pub fn insert_tagged_ex(&self, target: u64, func: SeNtFn64, has_eh: bool, has_fast_abi: bool) {
+        let raw = (func as usize) | (has_eh as usize) | ((has_fast_abi as usize) << 1);
         let ptr_val = raw as *mut u8;
         let h = Self::hash(target);
         for probe in 0..8 {
@@ -220,7 +226,7 @@ impl CodeTable {
         let mut best_va = 0u64;
         let mut best_off = usize::MAX;
         for slot in self.slots.iter() {
-            let p = (slot.fn_ptr.load(Ordering::Relaxed) as usize) & !1usize;
+            let p = (slot.fn_ptr.load(Ordering::Relaxed) as usize) & !3usize;
             if p != 0 && host_pc >= p {
                 let off = host_pc - p;
                 if off < best_off && off < 0x100000 {

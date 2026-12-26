@@ -358,6 +358,14 @@ fn inline_icall_2slot_enabled() -> bool {
     *EN.get_or_init(|| std::env::var("SE64_INLINE_ICALL_2SLOT").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Perf #77: allow eh=1 targets in inline nt_table probe via CallEhDirect (default on).
+/// Killswitch: SE64_INLINE_ICALL_EH=0.
+#[inline(always)]
+fn inline_icall_eh_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("SE64_INLINE_ICALL_EH").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Static scan for Perf #75: determines whether `fast_body` must spill (rcx, rdx, r8, r9, rsp)
 /// to SeCpu on entry because the function can execute a tail-jump, indirect/slow call,
 /// or slow helper flush (`flush_state_to_cpu`), and whether it contains any call at all.
@@ -2538,13 +2546,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.ins().brif(in_pe, probe_blk, &[], miss_blk, &[]);
             }
 
-            // Probe CodeTable slot 0 (and slot 1 on Perf #75):
-            // #[repr(C)] { target: u64 (+0), fn_ptr: usize (+8, bit 0 = has_eh) }.
+            // Probe 4M CodeTable slot 0 (and slot 1 on Perf #75/#77):
+            // #[repr(C)] { target: u64 (+0), fn_ptr: usize (+8, bit 0 = has_eh, bit 1 = has_fast_abi) }.
+            let allow_eh = inline_icall_eh_enabled();
+            let use_fast_abi = cfg!(target_arch = "aarch64") && fast_call_abi_enabled();
             self.b.append_block_param(fast_blk, types::I64);
             self.b.switch_to_block(probe_blk);
             let mul_k = self.b.ins().iconst(types::I64, 0x9E37_79B9_7F4A_7C15u64 as i64);
             let h = self.b.ins().imul(target, mul_k);
-            let idx = self.b.ins().ushr_imm(h, 44);
+            let idx = self.b.ins().ushr_imm(h, 42);
             let byte_off = self.b.ins().ishl_imm(idx, 4);
             let slots_base = self.helper_ptr(HelperId::NtTableSlots);
             let slot_addr = self.b.ins().iadd(slots_base, byte_off);
@@ -2552,10 +2562,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let slot_fn = self.b.ins().load(types::I64, mf_trusted(), slot_addr, 8);
             let va_ok = self.b.ins().icmp(IntCC::Equal, slot_va, target);
             let fn_nz = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
-            let eh_bit = self.b.ins().band_imm(slot_fn, 1);
-            let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
             let ok1 = self.b.ins().band(va_ok, fn_nz);
-            let fast_hit = self.b.ins().band(ok1, no_eh);
+            let fast_hit = if allow_eh {
+                ok1
+            } else {
+                let eh_bit = self.b.ins().band_imm(slot_fn, 1);
+                let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
+                self.b.ins().band(ok1, no_eh)
+            };
             if inline_icall_2slot_enabled() {
                 let probe1_blk = self.b.create_block();
                 self.b.set_cold_block(probe1_blk);
@@ -2564,17 +2578,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
                 self.b.switch_to_block(probe1_blk);
                 let idx1_raw = self.b.ins().iadd_imm(idx, 1);
-                let idx1 = self.and_imm(idx1_raw, 0xFFFFF);
+                let idx1 = self.and_imm(idx1_raw, 0x3F_FFFF);
                 let byte_off1 = self.b.ins().ishl_imm(idx1, 4);
                 let slot_addr1 = self.b.ins().iadd(slots_base, byte_off1);
                 let slot_va1 = self.b.ins().load(types::I64, mf_trusted(), slot_addr1, 0);
                 let slot_fn1 = self.b.ins().load(types::I64, mf_trusted(), slot_addr1, 8);
                 let va_ok1 = self.b.ins().icmp(IntCC::Equal, slot_va1, target);
                 let fn_nz1 = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn1, 0);
-                let eh_bit1 = self.b.ins().band_imm(slot_fn1, 1);
-                let no_eh1 = self.b.ins().icmp_imm(IntCC::Equal, eh_bit1, 0);
                 let ok2 = self.b.ins().band(va_ok1, fn_nz1);
-                let fast_hit1 = self.b.ins().band(ok2, no_eh1);
+                let fast_hit1 = if allow_eh {
+                    ok2
+                } else {
+                    let eh_bit1 = self.b.ins().band_imm(slot_fn1, 1);
+                    let no_eh1 = self.b.ins().icmp_imm(IntCC::Equal, eh_bit1, 0);
+                    self.b.ins().band(ok2, no_eh1)
+                };
                 self.b.ins().brif(fast_hit1, fast_blk, &[slot_fn1.into()], miss_blk, &[]);
                 self.b.seal_block(probe1_blk);
             } else {
@@ -2582,21 +2600,115 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.seal_block(probe_blk);
             }
 
-            // Fast path: push resume_pc onto guest RSP and invoke compiled target directly.
+            // Fast path: push resume_pc onto guest RSP and invoke compiled target directly
+            // (Perf #77: routes eh=1 via CallEhDirect and non-EH fast_abi hits to fast_body +16).
+            let post_call_blk = self.b.create_block();
+            self.b.append_block_param(post_call_blk, types::I32);
+
             self.b.switch_to_block(fast_blk);
-            let chosen_fn = self.b.block_params(fast_blk)[0];
+            let chosen_raw = self.b.block_params(fast_blk)[0];
             let cur_rsp = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 32);
             let new_rsp = self.b.ins().iadd_imm(cur_rsp, -8);
             self.b.ins().store(mf_trusted(), new_rsp, self.cpu, 32);
             self.b.ins().store(mf_trusted(), res, new_rsp, 0);
-            let fcall = self.b.ins().call_indirect(self.sig_cpu_i32, chosen_fn, &[self.cpu]);
-            let frc = self.b.inst_results(fcall)[0];
+            let std_fn = self.b.ins().band_imm(chosen_raw, !3i64);
+
+            if allow_eh {
+                let eh_blk = self.b.create_block();
+                let non_eh_blk = self.b.create_block();
+                self.b.set_cold_block(eh_blk);
+                let eh_bit = self.b.ins().band_imm(chosen_raw, 1);
+                let is_eh = self.b.ins().icmp_imm(IntCC::NotEqual, eh_bit, 0);
+                self.b.ins().brif(is_eh, eh_blk, &[], non_eh_blk, &[]);
+                self.b.seal_block(fast_blk);
+
+                self.b.switch_to_block(eh_blk);
+                let eh_helper = self.helper_ptr(HelperId::CallEhDirect);
+                let eh_call = self.b.ins().call_indirect(self.sig_call_guest, eh_helper, &[self.cpu, target, std_fn]);
+                let eh_rc = self.b.inst_results(eh_call)[0];
+                self.b.ins().jump(post_call_blk, &[eh_rc.into()]);
+                self.b.seal_block(eh_blk);
+
+                self.b.switch_to_block(non_eh_blk);
+                if use_fast_abi {
+                    let abi_fast_blk = self.b.create_block();
+                    let abi_std_blk = self.b.create_block();
+                    self.b.set_cold_block(abi_std_blk);
+                    let fast_bit = self.b.ins().band_imm(chosen_raw, 2);
+                    let is_fast = self.b.ins().icmp_imm(IntCC::NotEqual, fast_bit, 0);
+                    self.b.ins().brif(is_fast, abi_fast_blk, &[], abi_std_blk, &[]);
+                    self.b.seal_block(non_eh_blk);
+
+                    self.b.switch_to_block(abi_fast_blk);
+                    let fast_fn = self.b.ins().iadd_imm(std_fn, 16);
+                    let v_rcx = self.fast_arg_val(1);
+                    let v_rdx = self.fast_arg_val(2);
+                    let v_r8 = self.fast_arg_val(8);
+                    let v_r9 = self.fast_arg_val(9);
+                    let fc = self.b.ins().call_indirect(
+                        self.sig_fast_call,
+                        fast_fn,
+                        &[self.cpu, v_rcx, v_rdx, v_r8, v_r9, new_rsp],
+                    );
+                    let frc_fast = self.b.inst_results(fc)[0];
+                    self.b.ins().jump(post_call_blk, &[frc_fast.into()]);
+                    self.b.seal_block(abi_fast_blk);
+
+                    self.b.switch_to_block(abi_std_blk);
+                    let sc = self.b.ins().call_indirect(self.sig_cpu_i32, std_fn, &[self.cpu]);
+                    let frc_std = self.b.inst_results(sc)[0];
+                    self.b.ins().jump(post_call_blk, &[frc_std.into()]);
+                    self.b.seal_block(abi_std_blk);
+                } else {
+                    let sc = self.b.ins().call_indirect(self.sig_cpu_i32, std_fn, &[self.cpu]);
+                    let frc_std = self.b.inst_results(sc)[0];
+                    self.b.ins().jump(post_call_blk, &[frc_std.into()]);
+                    self.b.seal_block(non_eh_blk);
+                }
+            } else if use_fast_abi {
+                let abi_fast_blk = self.b.create_block();
+                let abi_std_blk = self.b.create_block();
+                self.b.set_cold_block(abi_std_blk);
+                let fast_bit = self.b.ins().band_imm(chosen_raw, 2);
+                let is_fast = self.b.ins().icmp_imm(IntCC::NotEqual, fast_bit, 0);
+                self.b.ins().brif(is_fast, abi_fast_blk, &[], abi_std_blk, &[]);
+                self.b.seal_block(fast_blk);
+
+                self.b.switch_to_block(abi_fast_blk);
+                let fast_fn = self.b.ins().iadd_imm(std_fn, 16);
+                let v_rcx = self.fast_arg_val(1);
+                let v_rdx = self.fast_arg_val(2);
+                let v_r8 = self.fast_arg_val(8);
+                let v_r9 = self.fast_arg_val(9);
+                let fc = self.b.ins().call_indirect(
+                    self.sig_fast_call,
+                    fast_fn,
+                    &[self.cpu, v_rcx, v_rdx, v_r8, v_r9, new_rsp],
+                );
+                let frc_fast = self.b.inst_results(fc)[0];
+                self.b.ins().jump(post_call_blk, &[frc_fast.into()]);
+                self.b.seal_block(abi_fast_blk);
+
+                self.b.switch_to_block(abi_std_blk);
+                let sc = self.b.ins().call_indirect(self.sig_cpu_i32, std_fn, &[self.cpu]);
+                let frc_std = self.b.inst_results(sc)[0];
+                self.b.ins().jump(post_call_blk, &[frc_std.into()]);
+                self.b.seal_block(abi_std_blk);
+            } else {
+                let sc = self.b.ins().call_indirect(self.sig_cpu_i32, std_fn, &[self.cpu]);
+                let frc_std = self.b.inst_results(sc)[0];
+                self.b.ins().jump(post_call_blk, &[frc_std.into()]);
+                self.b.seal_block(fast_blk);
+            }
+
+            self.b.switch_to_block(post_call_blk);
+            let frc = self.b.block_params(post_call_blk)[0];
             let rip = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 128);
             let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, frc, SE_OK as i64);
             let rip_ok = self.b.ins().icmp(IntCC::Equal, rip, res);
             let ret_ok = self.b.ins().band(rc_ok, rip_ok);
             self.b.ins().brif(ret_ok, ok_blk, &[], fin_blk, &[]);
-            self.b.seal_block(fast_blk);
+            self.b.seal_block(post_call_blk);
 
             // Cold tail-call / non-OK / unwind finish for fast-hit calls.
             self.b.switch_to_block(fin_blk);

@@ -46,9 +46,10 @@ pub enum HelperId {
     CallNtDirect = 21,
     NtTableSlots = 22,
     FinishNtCallFast = 23,
+    CallEhDirect = 24,
 }
 
-pub const HELPER_COUNT: usize = 24;
+pub const HELPER_COUNT: usize = 25;
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -78,6 +79,7 @@ pub fn helper_address(id: u16) -> Option<u64> {
         21 => se_jit_call_nt_direct as *const () as usize,
         22 => crate::nt_table_slots_ptr(),
         23 => se_jit_finish_nt_call_fast as *const () as usize,
+        24 => se_jit_call_eh_direct as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)

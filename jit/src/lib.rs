@@ -652,7 +652,8 @@ impl JitEngine {
         }
 
         let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
-        self.nt_table.insert_tagged(target, func, has_eh);
+        let fast_abi = cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled();
+        self.nt_table.insert_tagged_ex(target, func, has_eh, fast_abi);
         self.compiled_count.fetch_add(1, Ordering::Relaxed);
         CompileOutcome::Ok((func, has_eh))
     }

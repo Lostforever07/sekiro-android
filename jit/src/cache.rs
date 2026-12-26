@@ -21,7 +21,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 29;
+pub const CACHE_VERSION: u32 = 30;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -217,10 +217,11 @@ fn load_cache_file(
                 let Ok(ptrs) = arena.emit_batch(&slices) else {
                     return false;
                 };
+                let fast_abi = cfg!(target_arch = "aarch64") && crate::lower::fast_call_abi_enabled();
                 for ((va, flags, dcs), ptr) in meta.drain(..).zip(ptrs.into_iter()) {
                     let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
                     let has_eh = (flags & FLAG_EH) != 0;
-                    nt_table.insert_tagged(va, func, has_eh);
+                    nt_table.insert_tagged_ex(va, func, has_eh, fast_abi);
                     let base = ptr as usize;
                     for (off, rva) in dcs {
                         all_dc.push((base + off as usize, rva));
