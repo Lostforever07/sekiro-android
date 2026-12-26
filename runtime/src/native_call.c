@@ -552,6 +552,8 @@ static inline int w64_sc_check_vb(d3d_sc_t *sc, uint64_t ctx, uint32_t start, ui
     return 0;
 }
 
+static inline void w64_cb_inval_all(void);
+
 static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t fn, uint64_t *rax_out)
 {
     if (__builtin_expect(a0 != 0, 1)) {
