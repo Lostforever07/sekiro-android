@@ -236,6 +236,30 @@ impl WxArena {
         }
     }
 
+    /// Perf #75: snapshot current slab [start, end) ranges to distinguish JIT-compiled
+    /// functions (which carry the 16-byte std_entry header) from Rust HLE hooks in .text.
+    pub fn slab_ranges(&self) -> Vec<(usize, usize)> {
+        let slabs = self.slabs.lock().unwrap();
+        slabs
+            .iter()
+            .map(|s| {
+                let base = s.base as usize;
+                (base, base + s.used)
+            })
+            .collect()
+    }
+
+    pub fn contains_addr(&self, addr: usize) -> bool {
+        let slabs = self.slabs.lock().unwrap();
+        for s in slabs.iter() {
+            let base = s.base as usize;
+            if addr >= base && addr < base + s.used {
+                return true;
+            }
+        }
+        false
+    }
+
     fn alloc_slab(&self, min_size: usize) -> Result<Slab, String> {
         let size = (min_size.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
         let p = unsafe {

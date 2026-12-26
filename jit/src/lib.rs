@@ -206,36 +206,74 @@ impl JitEngine {
         }
     }
 
-    #[inline(always)]
-    fn direct_fast_entry(func: SeNtFn64) -> Option<u64> {
-        // Never add FAST_ENTRY_OFF to Rust-native HLE hooks (e.g. se_hle_sekiro_archive_hook).
-        if func as usize == (se_hle_sekiro_archive_hook as SeNtFn64) as usize {
-            return None;
+    /// Perf #75: Direct-link flush stub for Rust-native HLE hooks (e.g. se_hle_memcpy,
+    /// se_hle_memset, GXScene/archive hooks) that live in .text rather than WxArena.
+    /// Flushes x1..x5 into SeCpu and tail-branches straight to the C-ABI HLE function.
+    fn build_direct_hle_stub(func: SeNtFn64) -> Vec<u8> {
+        let func_addr = func as usize as u64;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut b = vec![0u8; 32];
+            // Offset 0:  STP x1, x2, [x0, #8]   (rcx, rdx)
+            // Offset 4:  STP x3, x4, [x0, #64]  (r8, r9)
+            // Offset 8:  STR x5, [x0, #32]      (rsp)
+            // Offset 12: LDR x16, [pc, #12]     (func @ 24)
+            // Offset 16: BR  x16
+            // Offset 20: NOP
+            // Offset 24: func_addr
+            b[0..4].copy_from_slice(&0xA900_8801u32.to_le_bytes());
+            b[4..8].copy_from_slice(&0xA904_1003u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0xF900_1005u32.to_le_bytes());
+            b[12..16].copy_from_slice(&0x5800_0070u32.to_le_bytes());
+            b[16..20].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+            b[20..24].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+            b[24..32].copy_from_slice(&func_addr.to_le_bytes());
+            b
         }
-        let off = if cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled() {
-            lower::FAST_ENTRY_OFF
-        } else {
-            0
-        };
-        Some((func as usize + off) as u64)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut b = vec![0x90u8; 16];
+            b[0] = 0x48; b[1] = 0xb8;
+            b[2..10].copy_from_slice(&func_addr.to_le_bytes());
+            b[10] = 0xff; b[11] = 0xe0;
+            b
+        }
+    }
+
+    #[inline(always)]
+    fn addr_in_ranges(addr: usize, ranges: &[(usize, usize)]) -> bool {
+        for &(s, e) in ranges {
+            if addr >= s && addr < e {
+                return true;
+            }
+        }
+        false
     }
 
     fn resolve_direct_target(&self, target_va: u64) -> Result<(u64, bool), String> {
-        let eh_func = match self.nt_table.get_tagged(target_va) {
+        let fast_abi = cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled();
+        let (eh_func, hle_func) = match self.nt_table.get_tagged(target_va) {
             Some((func, false)) => {
-                if let Some(entry) = Self::direct_fast_entry(func) {
-                    return Ok((entry, true));
+                if !fast_abi {
+                    return Ok((func as usize as u64, true));
                 }
-                None
+                if self.arena.contains_addr(func as usize) {
+                    return Ok(((func as usize + lower::FAST_ENTRY_OFF) as u64, true));
+                }
+                (None, Some(func))
             }
-            Some((func, true)) => Some(func),
-            None => None,
+            Some((func, true)) => (Some(func), None),
+            None => (None, None),
         };
         let mut stubs = self.direct_stubs.lock().unwrap();
         if let Some(&addr) = stubs.get(&target_va) {
             return Ok((addr, false));
         }
-        let stub_bytes = Self::build_direct_stub(target_va, eh_func);
+        let stub_bytes = if let Some(hf) = hle_func {
+            Self::build_direct_hle_stub(hf)
+        } else {
+            Self::build_direct_stub(target_va, eh_func)
+        };
         let ptr = self.arena.emit_live(&stub_bytes)?;
         let addr = ptr as usize as u64;
         stubs.insert(target_va, addr);
@@ -258,6 +296,8 @@ impl JitEngine {
         // tightly packed `emit_batch` pass (saving ~220-450 MB RAM and 28k+ iTLB pages
         // vs calling `emit_live` per stub). Compiled EH targets bypass L1_CACHE via
         // `se_jit_call_eh_direct`.
+        let fast_abi = cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled();
+        let arena_ranges = if fast_abi { self.arena.slab_ranges() } else { Vec::new() };
         let mut need_stub_vas: Vec<u64> = Vec::new();
         let mut need_stub_bytes: Vec<Vec<u8>> = Vec::new();
         let mut seen_stub: HashMap<u64, ()> = HashMap::new();
@@ -270,10 +310,10 @@ impl JitEngine {
                 }
                 match self.nt_table.get_tagged(target_va) {
                     Some((func, false)) => {
-                        if Self::direct_fast_entry(func).is_none() {
+                        if fast_abi && !Self::addr_in_ranges(func as usize, &arena_ranges) {
                             seen_stub.insert(target_va, ());
                             need_stub_vas.push(target_va);
-                            need_stub_bytes.push(Self::build_direct_stub(target_va, None));
+                            need_stub_bytes.push(Self::build_direct_hle_stub(func));
                         }
                     }
                     Some((func, true)) => {
@@ -314,8 +354,11 @@ impl JitEngine {
             let target_va = 0x14000_0000u64 + rva as u64;
             match self.nt_table.get_tagged(target_va) {
                 Some((func, false)) => {
-                    if let Some(entry) = Self::direct_fast_entry(func) {
-                        patches.push((slot_addr, entry));
+                    if !fast_abi {
+                        patches.push((slot_addr, func as usize as u64));
+                        linked += 1;
+                    } else if Self::addr_in_ranges(func as usize, &arena_ranges) {
+                        patches.push((slot_addr, (func as usize + lower::FAST_ENTRY_OFF) as u64));
                         linked += 1;
                     } else if let Some(&dst) = stubs.get(&target_va) {
                         patches.push((slot_addr, dst));
@@ -347,7 +390,6 @@ impl JitEngine {
             eprintln!("[aot] direct-link patch failed (live={live_pages}): {e}");
             return;
         }
-        let fast_abi = cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled();
         eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs} live={live_pages} fast_abi={fast_abi}");
     }
 
