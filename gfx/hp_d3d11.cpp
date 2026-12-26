@@ -1301,6 +1301,59 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                 }
                             }
                             if (np_cnt >= 2) {
+                                /* Perf #74: split non-prime cores by max frequency so g_* workers and
+                                 * dxvk-cs/dxvk-submit run on fast performance cores (e.g. cpu2-6 = 0x7c),
+                                 * while background dxvk-shader* compiles stay on efficiency cores (e.g. cpu0-1 = 0x03).
+                                 * Killswitch: W64_WORKER_FAST_CORES=0 reverts to #69 uniform non_prime mask. */
+                                static int s_fast_cores = -1;
+                                static int s_logged_split = 0;
+                                if (s_fast_cores < 0) {
+                                    const char* ef = getenv("W64_WORKER_FAST_CORES");
+                                    s_fast_cores = (!ef || ef[0] != '0') ? 1 : 0;
+                                }
+                                cpu_set_t fast_set = non_prime;
+                                cpu_set_t slow_set = non_prime;
+                                unsigned long fast_mask = np_mask;
+                                unsigned long slow_mask = np_mask;
+                                if (s_fast_cores && np_cnt >= 4) {
+                                    long freqs[64];
+                                    long min_f = 0, max_f = 0;
+                                    for (long c = 0; c < ncpu_i; c++) {
+                                        freqs[c] = 0;
+                                        if (!(np_mask & (1UL << c))) continue;
+                                        char fp[96];
+                                        snprintf(fp, sizeof(fp), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+                                        if (FILE* ff = fopen(fp, "r")) {
+                                            long f = 0;
+                                            if (fscanf(ff, "%ld", &f) == 1 && f > 0) {
+                                                freqs[c] = f;
+                                                if (min_f == 0 || f < min_f) min_f = f;
+                                                if (f > max_f) max_f = f;
+                                            }
+                                            fclose(ff);
+                                        }
+                                    }
+                                    if (min_f > 0 && max_f > min_f) {
+                                        cpu_set_t fs, ss;
+                                        CPU_ZERO(&fs); CPU_ZERO(&ss);
+                                        unsigned long fm = 0, sm = 0;
+                                        int fc = 0, sc = 0;
+                                        for (long c = 0; c < ncpu_i; c++) {
+                                            if (!(np_mask & (1UL << c)) || freqs[c] <= 0) continue;
+                                            if (freqs[c] > min_f) { CPU_SET((int)c, &fs); fm |= (1UL << c); fc++; }
+                                            else { CPU_SET((int)c, &ss); sm |= (1UL << c); sc++; }
+                                        }
+                                        if (fc >= 2 && sc >= 1) {
+                                            fast_set = fs; fast_mask = fm;
+                                            slow_set = ss; slow_mask = sm;
+                                            if (!s_logged_split) {
+                                                s_logged_split = 1;
+                                                w64_log_error("[perf74] worker-affinity fast=0x%lx(%d) slow=0x%lx(%d) min=%ld max=%ld",
+                                                              fast_mask, fc, slow_mask, sc, min_f, max_f);
+                                            }
+                                        }
+                                    }
+                                }
                                 DIR* td = opendir("/proc/self/task");
                                 if (td) {
                                     struct dirent* de;
@@ -1323,13 +1376,15 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                         int is_cs = (strncmp(comm, "dxvk-cs", 7) == 0 || strncmp(comm, "dxvk-submit", 11) == 0);
                                         int is_guest = (comm[0] == 'g' && comm[1] == '_');
                                         if (is_shader || is_cs || is_guest) {
-                                            sched_setaffinity(t, sizeof(non_prime), &non_prime);
+                                            cpu_set_t* use_set = is_shader ? &slow_set : &fast_set;
+                                            unsigned long use_mask = is_shader ? slow_mask : fast_mask;
+                                            sched_setaffinity(t, sizeof(*use_set), use_set);
                                             int target_nice = is_shader ? 10 : (is_cs ? -2 : 0);
                                             if (is_shader || is_cs) setpriority(PRIO_PROCESS, (id_t)t, target_nice);
                                             if (iso_cnt < 64) iso_tids[iso_cnt++] = t;
                                             if (is_shader || is_cs) {
-                                                w64_log_error("[perf69] isolated %s tid=%d mask=0x%lx nice=%d",
-                                                              comm, t, np_mask, target_nice);
+                                                w64_log_error("[perf74] isolated %s tid=%d mask=0x%lx nice=%d",
+                                                              comm, t, use_mask, target_nice);
                                             }
                                         }
                                     }

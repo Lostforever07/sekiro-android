@@ -330,6 +330,12 @@ fn inline_icall_enabled() -> bool {
     })
 }
 
+#[inline(always)]
+fn dll_direct_link_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("SE64_DLL_DIRECT_LINK").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Identify synchronization functions (containing LOCK/XCHG-mem/CMPXCHG/XADD/PAUSE/FENCE)
 /// and invariant spin-wait basic blocks (small self-looping blocks polling an invariant
 /// memory address without writing memory or advancing the pointer).
@@ -3913,7 +3919,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Call => {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
-                    if self.identity_mem && (0x14000_0000..0x18000_0000).contains(&t) {
+                    let dl_end = if dll_direct_link_enabled() { 0x20000_0000u64 } else { 0x18000_0000u64 };
+                    if self.identity_mem && (0x14000_0000..dl_end).contains(&t) {
                         if let Some(leaf_insns) = self.inline_leaves.get(&t).cloned() {
                             let saved_live = self.cur_live_flags;
                             self.cur_live_flags = ALL_ARITH_FLAGS;

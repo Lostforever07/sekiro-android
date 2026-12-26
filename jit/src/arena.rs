@@ -410,6 +410,45 @@ impl WxArena {
 
     /// Batch-patch 8-byte literal slots across slabs before guest code executes.
     /// Switches each affected slab RW -> write -> RX once with icache flush.
+    /// Perf #74: Page-granular W^X-safe batch patch for freshly emitted post-init DLL pages
+    /// (allocated via `emit_live`, so no running thread executes on any of these pages).
+    pub fn patch_u64_pages(&self, patches: &[(usize, u64)]) -> Result<(), String> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        let _slabs = self.slabs.lock().unwrap();
+        let ps = self.page_size;
+        let pm = !(ps - 1);
+        let mut pages: Vec<usize> = Vec::with_capacity(patches.len());
+        for &(addr, _) in patches {
+            let p0 = addr & pm;
+            pages.push(p0);
+            let p1 = (addr + 7) & pm;
+            if p1 != p0 {
+                pages.push(p1);
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        for &p in &pages {
+            if unsafe { libc::mprotect(p as *mut _, ps, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                return Err(format!("patch_u64_pages mprotect RW failed at 0x{p:x}"));
+            }
+        }
+        for &(addr, val) in patches {
+            unsafe {
+                ptr::write_unaligned(addr as *mut u64, val);
+            }
+        }
+        for &p in &pages {
+            if unsafe { libc::mprotect(p as *mut _, ps, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+                return Err(format!("patch_u64_pages mprotect RX failed at 0x{p:x}"));
+            }
+            clear_icache(p as *const u8, ps);
+        }
+        Ok(())
+    }
+
     pub fn patch_u64_batch(&self, patches: &[(usize, u64)]) -> Result<(), String> {
         if patches.is_empty() {
             return Ok(());

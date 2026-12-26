@@ -40,6 +40,10 @@ struct JitEngine {
     pending_direct_calls: Mutex<Vec<(usize, u32)>>,
     /// Perf #45: cached 32-byte fallback stubs for EH or uncompiled direct targets.
     direct_stubs: Mutex<HashMap<u64, u64>>,
+    /// Perf #74: defer direct-link patching during post-init DLL batch compile (`add_image`).
+    defer_direct_link: AtomicBool,
+    /// Perf #74: true if loaded disk cache already contains companion DLL direct-call relocs.
+    dll_cache_has_direct_links: AtomicBool,
 }
 
 enum CompileOutcome {
@@ -73,6 +77,8 @@ impl JitEngine {
             fail_logged: AtomicUsize::new(0),
             pending_direct_calls: Mutex::new(Vec::new()),
             direct_stubs: Mutex::new(HashMap::new()),
+            defer_direct_link: AtomicBool::new(false),
+            dll_cache_has_direct_links: AtomicBool::new(false),
         }
     }
 
@@ -166,6 +172,10 @@ impl JitEngine {
     }
 
     fn link_direct_calls(&self) {
+        self.link_direct_calls_ex(false);
+    }
+
+    fn link_direct_calls_ex(&self, live_pages: bool) {
         let pending = {
             let mut g = self.pending_direct_calls.lock().unwrap();
             std::mem::take(&mut *g)
@@ -246,11 +256,16 @@ impl JitEngine {
         }
         let unique_stubs = stubs.len();
         drop(stubs);
-        if let Err(e) = self.arena.patch_u64_batch(&patches) {
-            eprintln!("[aot] direct-link patch_u64_batch failed: {e}");
+        let res = if live_pages {
+            self.arena.patch_u64_pages(&patches)
+        } else {
+            self.arena.patch_u64_batch(&patches)
+        };
+        if let Err(e) = res {
+            eprintln!("[aot] direct-link patch failed (live={live_pages}): {e}");
             return;
         }
-        eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs}");
+        eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs} live={live_pages}");
     }
 
     #[inline(always)]
@@ -474,7 +489,7 @@ impl JitEngine {
 
         // If AOT is already locked (runtime miss or post-init DLL), patch direct_calls
         // into `patched` in RAM before emit_live so no live page ever toggles RW.
-        let locked_now = self.aot_locked.load(Ordering::Acquire);
+        let locked_now = self.aot_locked.load(Ordering::Acquire) && !self.defer_direct_link.load(Ordering::Acquire);
         if locked_now && !compiled.direct_calls.is_empty() {
             for &(off, rva) in &compiled.direct_calls {
                 let pos = off as usize;
@@ -972,6 +987,8 @@ pub unsafe extern "C" fn w64_jit_init(
         &eng.arena,
         &eng.nt_table,
     );
+    let has_dll_dc = pending_dc.iter().any(|&(_, rva)| rva >= 0x4000_0000);
+    eng.dll_cache_has_direct_links.store(has_dll_dc, Ordering::Release);
     if !pending_dc.is_empty() {
         eng.pending_direct_calls.lock().unwrap().extend(pending_dc);
     }
@@ -1117,8 +1134,26 @@ pub unsafe extern "C" fn w64_jit_add_image(
         // is never dropped. (No guest DLL maps today: modules_lazy.c
         // lists only the exe and LoadLibrary returns host modules.)
         let total = targets.len();
+        let dll_dl = std::env::var("SE64_DLL_DIRECT_LINK").map(|v| v != "0").unwrap_or(true);
+        let need_refresh = dll_dl && image_base >= 0x18000_0000 && !eng.dll_cache_has_direct_links.load(Ordering::Acquire);
+        if need_refresh {
+            let mut evicted = 0usize;
+            for &t in &targets {
+                if eng.nt_table.invalidate(t) { evicted += 1; }
+            }
+            if evicted > 0 {
+                eprintln!("[perf74] refreshing {evicted} cached DLL targets at base=0x{image_base:x} for direct-linking (one-time)");
+            }
+        }
+        if dll_dl {
+            eng.defer_direct_link.store(true, Ordering::Release);
+        }
         let st = eng.compile_targets(&targets);
-        eprintln!("[aot] add_image base=0x{image_base:x} precompiled ok={} fail={} panics={} total={total} locked=1", st.ok, st.fail, st.panics);
+        if dll_dl {
+            eng.defer_direct_link.store(false, Ordering::Release);
+            eng.link_direct_calls_ex(true);
+        }
+        eprintln!("[aot] add_image base=0x{image_base:x} precompiled ok={} fail={} panics={} total={total} locked=1 dll_dl={}", st.ok, st.fail, st.panics, dll_dl as u32);
     }
     0
 }
