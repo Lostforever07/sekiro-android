@@ -336,6 +336,163 @@ fn dll_direct_link_enabled() -> bool {
     *EN.get_or_init(|| std::env::var("SE64_DLL_DIRECT_LINK").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Perf #75: Fast-register direct-link ABI on ARM64 (default on).
+/// Direct-linked calls pass (cpu, rcx, rdx, r8, r9, rsp) in ARM64 x0..x5 and enter at +16.
+/// Standard C-ABI callers enter at +0 (16-byte fallthrough trampoline loading x1..x5 from SeCpu).
+/// Killswitch: SE64_FAST_CALL_ABI=0.
+pub const FAST_ENTRY_OFF: usize = 16;
+const FAST_ARG_MASK: u16 = (1u16 << 1) | (1u16 << 2) | (1u16 << 8) | (1u16 << 9);
+const FAST_REG_MASK: u16 = FAST_ARG_MASK | (1u16 << 4);
+
+#[inline(always)]
+pub fn fast_call_abi_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("SE64_FAST_CALL_ABI").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Perf #75: 2-slot inline nt_table probe for indirect/virtual calls (default on).
+/// Killswitch: SE64_INLINE_ICALL_2SLOT=0.
+#[inline(always)]
+fn inline_icall_2slot_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("SE64_INLINE_ICALL_2SLOT").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Static scan for Perf #75: determines whether `fast_body` must spill (rcx, rdx, r8, r9, rsp)
+/// to SeCpu on entry because the function can execute a tail-jump, indirect/slow call,
+/// or slow helper flush (`flush_state_to_cpu`), and whether it contains any call at all.
+fn analyze_fast_abi_entry(decoded: &DecodedFunction, stop_pc: u64, dl_end: u64) -> (bool, bool) {
+    if decoded.instructions.is_empty() || stop_pc != 0 {
+        return (true, true);
+    }
+    let mut needs_full_spill = false;
+    let mut has_any_call = false;
+    for ins in decoded.instructions.values() {
+        let fc = ins.flow_control();
+        match fc {
+            FlowControl::Call => {
+                has_any_call = true;
+                let t = ins.near_branch_target();
+                if !(0x14000_0000u64..dl_end).contains(&t) {
+                    needs_full_spill = true;
+                }
+            }
+            FlowControl::IndirectCall => {
+                has_any_call = true;
+                needs_full_spill = true;
+            }
+            FlowControl::IndirectBranch | FlowControl::Exception | FlowControl::Interrupt => {
+                needs_full_spill = true;
+            }
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                let t = ins.near_branch_target();
+                if !decoded.instructions.contains_key(&t) {
+                    needs_full_spill = true;
+                }
+            }
+            _ => {}
+        }
+        if !matches!(
+            fc,
+            FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Exception
+                | FlowControl::Interrupt
+        ) && !decoded.instructions.contains_key(&ins.next_ip())
+        {
+            // Implicit fall-off tail dispatch at end of decoded span.
+            needs_full_spill = true;
+        }
+        if ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() {
+            needs_full_spill = true;
+        }
+        let m = ins.mnemonic();
+        if matches!(
+            m,
+            Mnemonic::Cmpxchg
+                | Mnemonic::Cmpxchg8b
+                | Mnemonic::Cmpxchg16b
+                | Mnemonic::Div
+                | Mnemonic::Idiv
+                | Mnemonic::Mul
+                | Mnemonic::Imul
+                | Mnemonic::Xadd
+                | Mnemonic::Cpuid
+                | Mnemonic::Rdtsc
+                | Mnemonic::Rdtscp
+                | Mnemonic::Xgetbv
+                | Mnemonic::Syscall
+                | Mnemonic::Int
+                | Mnemonic::Int3
+                | Mnemonic::Ud2
+                | Mnemonic::Fld
+                | Mnemonic::Fst
+                | Mnemonic::Fstp
+                | Mnemonic::Fild
+                | Mnemonic::Fist
+                | Mnemonic::Fistp
+                | Mnemonic::Fisttp
+                | Mnemonic::Fadd
+                | Mnemonic::Faddp
+                | Mnemonic::Fsub
+                | Mnemonic::Fsubp
+                | Mnemonic::Fsubr
+                | Mnemonic::Fsubrp
+                | Mnemonic::Fmul
+                | Mnemonic::Fmulp
+                | Mnemonic::Fdiv
+                | Mnemonic::Fdivp
+                | Mnemonic::Fdivr
+                | Mnemonic::Fdivrp
+                | Mnemonic::Fcom
+                | Mnemonic::Fcomp
+                | Mnemonic::Fcompp
+                | Mnemonic::Fucom
+                | Mnemonic::Fucomp
+                | Mnemonic::Fucompp
+                | Mnemonic::Fcomi
+                | Mnemonic::Fcomip
+                | Mnemonic::Fucomi
+                | Mnemonic::Fucomip
+                | Mnemonic::Fxch
+                | Mnemonic::Fchs
+                | Mnemonic::Fabs
+                | Mnemonic::Fsqrt
+                | Mnemonic::Fnstcw
+                | Mnemonic::Fldcw
+                | Mnemonic::Fnstsw
+                | Mnemonic::Fstcw
+                | Mnemonic::Fstsw
+                | Mnemonic::Finit
+                | Mnemonic::Fclex
+                | Mnemonic::Fninit
+                | Mnemonic::Fnclex
+                | Mnemonic::Fcmovb
+                | Mnemonic::Fcmovbe
+                | Mnemonic::Fcmove
+                | Mnemonic::Fcmovnb
+                | Mnemonic::Fcmovnbe
+                | Mnemonic::Fcmovne
+                | Mnemonic::Fcmovnu
+                | Mnemonic::Fcmovu
+                | Mnemonic::Sysenter
+                | Mnemonic::Fxsave
+                | Mnemonic::Fxrstor
+                | Mnemonic::Xsave
+                | Mnemonic::Xrstor
+                | Mnemonic::Stmxcsr
+                | Mnemonic::Ldmxcsr
+        ) {
+            needs_full_spill = true;
+        }
+        if needs_full_spill && has_any_call {
+            break;
+        }
+    }
+    (needs_full_spill, has_any_call)
+}
+
 /// Identify synchronization functions (containing LOCK/XCHG-mem/CMPXCHG/XADD/PAUSE/FENCE)
 /// and invariant spin-wait basic blocks (small self-looping blocks polling an invariant
 /// memory address without writing memory or advancing the pointer).
@@ -1534,6 +1691,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) df: Variable,
     pub(crate) blocks: HashMap<u64, Block>,
     pub(crate) identity_mem: bool,
+    pub(crate) fast_abi: bool,
     pub(crate) arm_tso_mode: u32,
     pub(crate) is_sync_func: bool,
     pub(crate) is_frame_ptr: bool,
@@ -1556,6 +1714,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_tail_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_cpu_i32: cranelift_codegen::ir::SigRef,
+    pub(crate) sig_fast_call: cranelift_codegen::ir::SigRef,
     pub(crate) sig_poll: cranelift_codegen::ir::SigRef,
     pub(crate) sig_cmpxchg: cranelift_codegen::ir::SigRef,
     pub(crate) sig_xadd: cranelift_codegen::ir::SigRef,
@@ -1614,6 +1773,34 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.load_state_from_cpu_ex(self.usage.uses_flags);
     }
 
+    /// Perf #75: Entry-block loader when `fast_abi == true`.
+    /// Uses ARM64 register params (rcx, rdx, r8, r9, rsp) directly without loading from SeCpu,
+    /// and spills only `spill_mask` subset back to SeCpu for non-leaf/tail-jump/indirect-call safety.
+    pub(crate) fn load_state_from_cpu_fast(&mut self, fast_params: [Value; 5], spill_mask: u16) {
+        let mf = mf_trusted();
+        let fast_indices: [usize; 5] = [1, 2, 8, 9, 4];
+        for (slot, &reg_idx) in fast_indices.iter().enumerate() {
+            let bit = 1u16 << reg_idx;
+            let pval = fast_params[slot];
+            if (self.usage.used_gprs & bit) != 0 {
+                self.b.def_var(self.regs[reg_idx], pval);
+            }
+            if (spill_mask & bit) != 0 {
+                self.b.ins().store(mf, pval, self.cpu, (reg_idx * 8) as i32);
+            }
+        }
+        let non_fast_gprs = self.usage.used_gprs & !FAST_REG_MASK;
+        self.load_state_from_cpu_masked(non_fast_gprs, self.usage.used_xmms, self.usage.uses_flags);
+    }
+
+    fn fast_arg_val(&mut self, idx: usize) -> Value {
+        if (self.usage.used_gprs & (1u16 << idx)) != 0 {
+            self.b.use_var(self.regs[idx])
+        } else {
+            self.b.ins().load(types::I64, mf_trusted(), self.cpu, (idx * 8) as i32)
+        }
+    }
+
     pub(crate) fn load_state_from_cpu_ex(&mut self, load_flags: bool) {
         self.load_state_from_cpu_masked(self.usage.used_gprs, self.usage.used_xmms, load_flags);
     }
@@ -1670,8 +1857,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
+        self.flush_state_to_cpu_masked(flush_flags, 0);
+    }
+
+    pub(crate) fn flush_state_to_cpu_masked(&mut self, flush_flags: bool, skip_gpr_mask: u16) {
         let mf = mf_trusted();
-        let written = self.usage.written_gprs & self.dirty_gprs;
+        let written = (self.usage.written_gprs & self.dirty_gprs) & !skip_gpr_mask;
         for i in 0..16 {
             if (written & (1u16 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
@@ -2347,7 +2538,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.ins().brif(in_pe, probe_blk, &[], miss_blk, &[]);
             }
 
-            // Probe CodeTable slot 0: #[repr(C)] { target: u64 (+0), fn_ptr: usize (+8, bit 0 = has_eh) }.
+            // Probe CodeTable slot 0 (and slot 1 on Perf #75):
+            // #[repr(C)] { target: u64 (+0), fn_ptr: usize (+8, bit 0 = has_eh) }.
+            self.b.append_block_param(fast_blk, types::I64);
             self.b.switch_to_block(probe_blk);
             let mul_k = self.b.ins().iconst(types::I64, 0x9E37_79B9_7F4A_7C15u64 as i64);
             let h = self.b.ins().imul(target, mul_k);
@@ -2363,16 +2556,40 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
             let ok1 = self.b.ins().band(va_ok, fn_nz);
             let fast_hit = self.b.ins().band(ok1, no_eh);
-            self.b.ins().brif(fast_hit, fast_blk, &[], miss_blk, &[]);
-            self.b.seal_block(probe_blk);
+            if inline_icall_2slot_enabled() {
+                let probe1_blk = self.b.create_block();
+                self.b.set_cold_block(probe1_blk);
+                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn], probe1_blk, &[]);
+                self.b.seal_block(probe_blk);
+
+                self.b.switch_to_block(probe1_blk);
+                let idx1_raw = self.b.ins().iadd_imm(idx, 1);
+                let idx1 = self.and_imm(idx1_raw, 0xFFFFF);
+                let byte_off1 = self.b.ins().ishl_imm(idx1, 4);
+                let slot_addr1 = self.b.ins().iadd(slots_base, byte_off1);
+                let slot_va1 = self.b.ins().load(types::I64, mf_trusted(), slot_addr1, 0);
+                let slot_fn1 = self.b.ins().load(types::I64, mf_trusted(), slot_addr1, 8);
+                let va_ok1 = self.b.ins().icmp(IntCC::Equal, slot_va1, target);
+                let fn_nz1 = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn1, 0);
+                let eh_bit1 = self.b.ins().band_imm(slot_fn1, 1);
+                let no_eh1 = self.b.ins().icmp_imm(IntCC::Equal, eh_bit1, 0);
+                let ok2 = self.b.ins().band(va_ok1, fn_nz1);
+                let fast_hit1 = self.b.ins().band(ok2, no_eh1);
+                self.b.ins().brif(fast_hit1, fast_blk, &[slot_fn1], miss_blk, &[]);
+                self.b.seal_block(probe1_blk);
+            } else {
+                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn], miss_blk, &[]);
+                self.b.seal_block(probe_blk);
+            }
 
             // Fast path: push resume_pc onto guest RSP and invoke compiled target directly.
             self.b.switch_to_block(fast_blk);
+            let chosen_fn = self.b.block_params(fast_blk)[0];
             let cur_rsp = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 32);
             let new_rsp = self.b.ins().iadd_imm(cur_rsp, -8);
             self.b.ins().store(mf_trusted(), new_rsp, self.cpu, 32);
             self.b.ins().store(mf_trusted(), res, new_rsp, 0);
-            let fcall = self.b.ins().call_indirect(self.sig_cpu_i32, slot_fn, &[self.cpu]);
+            let fcall = self.b.ins().call_indirect(self.sig_cpu_i32, chosen_fn, &[self.cpu]);
             let frc = self.b.inst_results(fcall)[0];
             let rip = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 128);
             let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, frc, SE_OK as i64);
@@ -2465,11 +2682,39 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let res = self.b.ins().iconst(types::I64, resume_pc as i64);
         self.b.ins().store(mf_trusted(), res, new_rsp, 0);
         self.flush_blk_tso_store();
-        self.flush_state_for_call_or_ret();
 
         let fn_addr = self.direct_target_ptr(target_va);
-        let call = self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
-        let rc = self.b.inst_results(call)[0];
+        let rc = if self.fast_abi {
+            // Perf #75: Pass (rcx, rdx, r8, r9, rsp) in ARM64 x1..x5 without flushing them to SeCpu.
+            // If a rare custom-ABI call keeps any volatile arg reg live across the call, store it first.
+            let flush_flags = self.usage.writes_flags && (!self.identity_mem || self.usage.writes_df);
+            let keep_volatile = self.cur_post_call_gprs & FAST_ARG_MASK;
+            self.flush_state_to_cpu_masked(flush_flags, FAST_REG_MASK);
+            if keep_volatile != 0 {
+                let mf = mf_trusted();
+                for &reg_idx in &[1usize, 2, 8, 9] {
+                    let bit = 1u16 << reg_idx;
+                    if (keep_volatile & bit) != 0 && (self.usage.used_gprs & bit) != 0 {
+                        let v = self.b.use_var(self.regs[reg_idx]);
+                        self.b.ins().store(mf, v, self.cpu, (reg_idx * 8) as i32);
+                    }
+                }
+            }
+            let v_rcx = self.fast_arg_val(1);
+            let v_rdx = self.fast_arg_val(2);
+            let v_r8 = self.fast_arg_val(8);
+            let v_r9 = self.fast_arg_val(9);
+            let call = self.b.ins().call_indirect(
+                self.sig_fast_call,
+                fn_addr,
+                &[self.cpu, v_rcx, v_rdx, v_r8, v_r9, new_rsp],
+            );
+            self.b.inst_results(call)[0]
+        } else {
+            self.flush_state_for_call_or_ret();
+            let call = self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
+            self.b.inst_results(call)[0]
+        };
 
         let ok_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
@@ -2499,7 +2744,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
         let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
-        self.load_state_from_cpu_masked(self.cur_post_call_gprs, self.cur_post_call_xmms, reload_flags);
+        let reload_gprs = if self.fast_abi {
+            self.cur_post_call_gprs | (1u16 << 4)
+        } else {
+            self.cur_post_call_gprs
+        };
+        self.load_state_from_cpu_masked(reload_gprs, self.cur_post_call_xmms, reload_flags);
         self.dirty_gprs = 0;
         self.dirty_xmms = 0;
     }
@@ -4852,11 +5102,26 @@ pub fn compile_function_for_isa_with_tso(
     } else {
         HashMap::new()
     };
+    let is_aarch64 = matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_));
+    let fast_abi = identity_mem && is_aarch64 && fast_call_abi_enabled();
+    let dl_end = if dll_direct_link_enabled() { 0x20000_0000u64 } else { 0x18000_0000u64 };
+    let (needs_full_spill, has_any_call) = if fast_abi {
+        analyze_fast_abi_entry(decoded, stop_pc, dl_end)
+    } else {
+        (false, false)
+    };
     let cc = CallConv::triple_default(isa.triple());
 
     let mut sig = Signature::new(cc);
-    sig.params.push(AbiParam::new(types::I64)); // SeCpu *
-    sig.returns.push(AbiParam::new(types::I32)); // int rc
+    sig.params.push(AbiParam::new(types::I64)); // x0: SeCpu *
+    if fast_abi {
+        sig.params.push(AbiParam::new(types::I64)); // x1: rcx
+        sig.params.push(AbiParam::new(types::I64)); // x2: rdx
+        sig.params.push(AbiParam::new(types::I64)); // x3: r8
+        sig.params.push(AbiParam::new(types::I64)); // x4: r9
+        sig.params.push(AbiParam::new(types::I64)); // x5: rsp
+    }
+    sig.returns.push(AbiParam::new(types::I32)); // w0: int rc
 
     let mut ctx = Context::new();
     ctx.func.name = UserFuncName::user(0, decoded.entry as u32);
@@ -4869,7 +5134,13 @@ pub fn compile_function_for_isa_with_tso(
         let entry_blk = b.create_block();
         b.append_block_params_for_function_params(entry_blk);
         b.switch_to_block(entry_blk);
-        let cpu = b.block_params(entry_blk)[0];
+        let entry_params = b.block_params(entry_blk);
+        let cpu = entry_params[0];
+        let fast_params = if fast_abi {
+            Some([entry_params[1], entry_params[2], entry_params[3], entry_params[4], entry_params[5]])
+        } else {
+            None
+        };
 
         let regs: [Variable; 16] = core::array::from_fn(|_| b.declare_var(types::I64));
         let xmms: [Variable; 16] = core::array::from_fn(|_| b.declare_var(types::I8X16));
@@ -4897,6 +5168,11 @@ pub fn compile_function_for_isa_with_tso(
         let sig_call_guest = mk_sig(&mut b, &[types::I64, types::I64, types::I64], Some(types::I32));
         let sig_tail_guest = mk_sig(&mut b, &[types::I64, types::I64], Some(types::I32));
         let sig_cpu_i32 = mk_sig(&mut b, &[types::I64], Some(types::I32));
+        let sig_fast_call = mk_sig(
+            &mut b,
+            &[types::I64, types::I64, types::I64, types::I64, types::I64, types::I64],
+            Some(types::I32),
+        );
         let sig_poll = mk_sig(&mut b, &[types::I64, types::I64], Some(types::I32));
         let sig_cmpxchg = mk_sig(&mut b, &[types::I64, types::I64, types::I64, types::I32], Some(types::I32));
         let sig_xadd = mk_sig(&mut b, &[types::I64, types::I64, types::I64, types::I32], Some(types::I64));
@@ -4928,6 +5204,7 @@ pub fn compile_function_for_isa_with_tso(
             df,
             blocks,
             identity_mem,
+            fast_abi,
             arm_tso_mode: tso_mode,
             is_sync_func,
             is_frame_ptr,
@@ -4949,6 +5226,7 @@ pub fn compile_function_for_isa_with_tso(
             sig_call_guest,
             sig_tail_guest,
             sig_cpu_i32,
+            sig_fast_call,
             sig_poll,
             sig_cmpxchg,
             sig_xadd,
@@ -4960,7 +5238,18 @@ pub fn compile_function_for_isa_with_tso(
             sig_unsupported,
         };
 
-        lower.load_state_from_cpu();
+        if let Some(fp) = fast_params {
+            let spill_mask = if needs_full_spill {
+                FAST_REG_MASK
+            } else if has_any_call {
+                FAST_ARG_MASK & !usage.used_gprs
+            } else {
+                0
+            };
+            lower.load_state_from_cpu_fast(fp, spill_mask);
+        } else {
+            lower.load_state_from_cpu();
+        }
         let first_blk = *lower.blocks.get(&decoded.entry).unwrap();
         lower.b.ins().jump(first_blk, &[]);
         lower.b.seal_block(entry_blk);
@@ -5108,12 +5397,34 @@ pub fn compile_function_for_isa_with_tso(
         }
     }
 
-    if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_))
+    if is_aarch64
         && tso_mode == 2
         && !is_sync_func
         && spin_blocks.is_empty()
     {
         rewrite_dmb_ish_to_ishst(&mut bytes, &relocs, &direct_calls);
+    }
+
+    if fast_abi {
+        // Perf #75: Prepend 16-byte ARM64 std_entry fallthrough trampoline:
+        //   0: ldp x1, x2, [x0, #8]   (rcx, rdx)
+        //   4: ldp x3, x4, [x0, #64]  (r8, r9)
+        //   8: ldr x5, [x0, #32]      (rsp)
+        //  12: nop                    (16-byte alignment for fast_body)
+        //  16: fast_body
+        let mut wrapped = Vec::with_capacity(FAST_ENTRY_OFF + bytes.len());
+        wrapped.extend_from_slice(&0xA940_8801u32.to_le_bytes());
+        wrapped.extend_from_slice(&0xA944_1003u32.to_le_bytes());
+        wrapped.extend_from_slice(&0xF940_1005u32.to_le_bytes());
+        wrapped.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        wrapped.extend_from_slice(&bytes);
+        bytes = wrapped;
+        for (off, _) in &mut relocs {
+            *off += FAST_ENTRY_OFF as u32;
+        }
+        for (off, _) in &mut direct_calls {
+            *off += FAST_ENTRY_OFF as u32;
+        }
     }
 
     Ok(CompiledCode { bytes, relocs, direct_calls })

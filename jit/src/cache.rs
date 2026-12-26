@@ -21,7 +21,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"SOTTRJT7";
 // aot_cache dir. The old lazy sottrjit-v4 fragment-bounded cache must
 // never be mistaken for the full AOT set, and no offline/bundled
 // assets/aot file is loaded at runtime at all.
-pub const CACHE_VERSION: u32 = 28;
+pub const CACHE_VERSION: u32 = 29;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;
@@ -350,7 +350,8 @@ impl DiskCache {
 
         // Only this phone's own on-device cache: a seeded/offline
         // "-aot-" bundle in the dir is deliberately never read.
-        let stem = format!("sottrjit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-{pe_sha16}");
+        let abi_tag = if cfg!(target_arch = "aarch64") && !crate::lower::fast_call_abi_enabled() { "-noabi" } else { "" };
+        let stem = format!("sottrjit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}{abi_tag}-{pe_sha16}");
         let path = dir.join(format!("{stem}.bin"));
         let failed = Mutex::new(open_fail_cache(&dir.join(format!("{stem}-fail.bin")), pe_size));
         let (header_ok, loaded, valid_len, pending_dc) = load_cache_file(&path, pe_size, arena, nt_table);

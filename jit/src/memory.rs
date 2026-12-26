@@ -1169,8 +1169,17 @@ pub unsafe extern "C" fn w64_jit_hot_pc_dump() {
         line.push_str(&format!(" 0x{v:x}:{c}"));
     }
     line.push_str(&format!(" | call64(tot={call_tot})"));
-    for (c, v) in calls.iter().take(8) {
-        line.push_str(&format!(" 0x{v:x}:{c}"));
+    for (idx, (c, v)) in calls.iter().take(8).enumerate() {
+        if idx < 4 {
+            let tag = match crate::nt_fast_lookup_global(*v) {
+                Some((_, true)) => "(eh=1)",
+                Some((_, false)) => "(eh=0)",
+                None => "(miss)",
+            };
+            line.push_str(&format!(" 0x{v:x}:{c}{tag}"));
+        } else {
+            line.push_str(&format!(" 0x{v:x}:{c}"));
+        }
     }
     eprintln!("{line}");
 }

@@ -88,6 +88,33 @@ impl JitEngine {
             let helper = crate::memory::se_jit_call_eh_direct as *const () as usize as u64;
             #[cfg(target_arch = "aarch64")]
             {
+                if lower::fast_call_abi_enabled() {
+                    let mut b = vec![0u8; 56];
+                    // Perf #75: flush fast-register args (x1..x5) into SeCpu before EH helper.
+                    // Offset 0:  STP x1, x2, [x0, #8]   (rcx, rdx)
+                    // Offset 4:  STP x3, x4, [x0, #64]  (r8, r9)
+                    // Offset 8:  STR x5, [x0, #32]      (rsp)
+                    // Offset 12: LDR x1, [pc, #20]      (target_va @ 32)
+                    // Offset 16: LDR x2, [pc, #24]      (func @ 40)
+                    // Offset 20: LDR x16, [pc, #28]     (se_jit_call_eh_direct @ 48)
+                    // Offset 24: BR  x16
+                    // Offset 28: NOP
+                    // Offset 32: target_va
+                    // Offset 40: func
+                    // Offset 48: helper
+                    b[0..4].copy_from_slice(&0xA900_8801u32.to_le_bytes());
+                    b[4..8].copy_from_slice(&0xA904_1003u32.to_le_bytes());
+                    b[8..12].copy_from_slice(&0xF900_1005u32.to_le_bytes());
+                    b[12..16].copy_from_slice(&0x5800_00A1u32.to_le_bytes());
+                    b[16..20].copy_from_slice(&0x5800_00C2u32.to_le_bytes());
+                    b[20..24].copy_from_slice(&0x5800_00F0u32.to_le_bytes());
+                    b[24..28].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+                    b[28..32].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    b[32..40].copy_from_slice(&target_va.to_le_bytes());
+                    b[40..48].copy_from_slice(&func_addr.to_le_bytes());
+                    b[48..56].copy_from_slice(&helper.to_le_bytes());
+                    return b;
+                }
                 let mut b = vec![0u8; 48];
                 // Offset 0:  LDR x1, [pc, #24]   (target_va)
                 // Offset 4:  LDR x2, [pc, #28]   (func)
@@ -126,6 +153,31 @@ impl JitEngine {
         let helper = crate::memory::se_jit_call_nt_direct_pushed as *const () as usize as u64;
         #[cfg(target_arch = "aarch64")]
         {
+            if lower::fast_call_abi_enabled() {
+                let mut b = vec![0u8; 48];
+                // Perf #75: flush fast-register args (x1..x5) into SeCpu before fallback helper.
+                // Offset 0:  STP x1, x2, [x0, #8]   (rcx, rdx)
+                // Offset 4:  STP x3, x4, [x0, #64]  (r8, r9)
+                // Offset 8:  STR x5, [x0, #32]      (rsp)
+                // Offset 12: LDR x1, [pc, #20]      (target_va @ 32)
+                // Offset 16: LDR x16, [pc, #24]     (se_jit_call_nt_direct_pushed @ 40)
+                // Offset 20: BR  x16
+                // Offset 24: NOP
+                // Offset 28: NOP
+                // Offset 32: target_va
+                // Offset 40: helper
+                b[0..4].copy_from_slice(&0xA900_8801u32.to_le_bytes());
+                b[4..8].copy_from_slice(&0xA904_1003u32.to_le_bytes());
+                b[8..12].copy_from_slice(&0xF900_1005u32.to_le_bytes());
+                b[12..16].copy_from_slice(&0x5800_00A1u32.to_le_bytes());
+                b[16..20].copy_from_slice(&0x5800_00D0u32.to_le_bytes());
+                b[20..24].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+                b[24..28].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                b[28..32].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                b[32..40].copy_from_slice(&target_va.to_le_bytes());
+                b[40..48].copy_from_slice(&helper.to_le_bytes());
+                return b;
+            }
             let mut b = vec![0u8; 32];
             // Offset 0:  LDR x1, [pc, #16]   (target_va)
             // Offset 4:  LDR x16, [pc, #20]  (se_jit_call_nt_direct_pushed)
@@ -154,9 +206,28 @@ impl JitEngine {
         }
     }
 
+    #[inline(always)]
+    fn direct_fast_entry(func: SeNtFn64) -> Option<u64> {
+        // Never add FAST_ENTRY_OFF to Rust-native HLE hooks (e.g. se_hle_sekiro_archive_hook).
+        if func as usize == (se_hle_sekiro_archive_hook as SeNtFn64) as usize {
+            return None;
+        }
+        let off = if cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled() {
+            lower::FAST_ENTRY_OFF
+        } else {
+            0
+        };
+        Some((func as usize + off) as u64)
+    }
+
     fn resolve_direct_target(&self, target_va: u64) -> Result<(u64, bool), String> {
         let eh_func = match self.nt_table.get_tagged(target_va) {
-            Some((func, false)) => return Ok((func as usize as u64, true)),
+            Some((func, false)) => {
+                if let Some(entry) = Self::direct_fast_entry(func) {
+                    return Ok((entry, true));
+                }
+                None
+            }
             Some((func, true)) => Some(func),
             None => None,
         };
@@ -198,7 +269,13 @@ impl JitEngine {
                     continue;
                 }
                 match self.nt_table.get_tagged(target_va) {
-                    Some((_, false)) => {}
+                    Some((func, false)) => {
+                        if Self::direct_fast_entry(func).is_none() {
+                            seen_stub.insert(target_va, ());
+                            need_stub_vas.push(target_va);
+                            need_stub_bytes.push(Self::build_direct_stub(target_va, None));
+                        }
+                    }
                     Some((func, true)) => {
                         seen_stub.insert(target_va, ());
                         need_stub_vas.push(target_va);
@@ -237,8 +314,13 @@ impl JitEngine {
             let target_va = 0x14000_0000u64 + rva as u64;
             match self.nt_table.get_tagged(target_va) {
                 Some((func, false)) => {
-                    patches.push((slot_addr, func as usize as u64));
-                    linked += 1;
+                    if let Some(entry) = Self::direct_fast_entry(func) {
+                        patches.push((slot_addr, entry));
+                        linked += 1;
+                    } else if let Some(&dst) = stubs.get(&target_va) {
+                        patches.push((slot_addr, dst));
+                        stubbed += 1;
+                    }
                 }
                 Some((_, true)) => {
                     if let Some(&dst) = stubs.get(&target_va) {
@@ -265,7 +347,8 @@ impl JitEngine {
             eprintln!("[aot] direct-link patch failed (live={live_pages}): {e}");
             return;
         }
-        eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs} live={live_pages}");
+        let fast_abi = cfg!(target_arch = "aarch64") && lower::fast_call_abi_enabled();
+        eprintln!("[aot] direct-link linked={linked} eh_direct={eh_linked} stubs={stubbed} unique_stubs={unique_stubs} live={live_pages} fast_abi={fast_abi}");
     }
 
     #[inline(always)]
