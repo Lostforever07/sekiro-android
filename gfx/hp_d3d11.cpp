@@ -60,6 +60,8 @@ void w64_native_set_imm_ctx(void* ctx);
 void w64_native_on_present(void);
 void w64_prof_start_render_tid(int tid);
 void w64_prof_dump_and_reset(void);
+void w64_cb_register(uint64_t buf, uint32_t size);
+void w64_cb_unregister(uint64_t buf);
 }
 
 namespace {
@@ -275,6 +277,18 @@ struct ResTrack final : public IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG r = --ref;
         if (!r) { g_rk_bytes[kind] -= bytes; g_rk_count[kind]--; delete this; }
+        return r;
+    }
+};
+static const GUID HP_CB_GUID = { 0x5e7d0073, 0x48b2, 0x4c1e, { 0x9a, 0x51, 0x68, 0x70, 0x2d, 0x63, 0x62, 0x37 } };
+struct CbCacheTrack final : public IUnknown {
+    std::atomic<ULONG> ref{ 1 };
+    uint64_t buf = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** p) override { if (p) *p = nullptr; return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref;
+        if (!r) { if (buf) w64_cb_unregister(buf); delete this; }
         return r;
     }
 };
@@ -548,11 +562,27 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
     case NK_BUF: {
         auto* d = reinterpret_cast<const D3D11_BUFFER_DESC*>(a[1]);
         uint64_t r = call();
-        if (uint32_t(r) == 0 && d) {
-            int k = d->Usage == D3D11_USAGE_STAGING ? RK_STAGING : (d->BindFlags & D3D11_BIND_VERTEX_BUFFER) ? RK_VB
-                  : (d->BindFlags & D3D11_BIND_INDEX_BUFFER) ? RK_IB : (d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? RK_CB
-                  : (d->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || (d->BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? RK_SBUF : RK_BUF;
-            res_track(a[3], k, d->ByteWidth);
+        if (uint32_t(r) == 0 && d && a[3]) {
+            static int s_reslog = -1;
+            if (s_reslog < 0) s_reslog = (getenv("HP_TEXLOG") || getenv("HP_RESLOG") || (getenv("W64_LOW_TEX") && atoi(getenv("W64_LOW_TEX")) >= 16)) ? 1 : 0;
+            if (s_reslog) {
+                int k = d->Usage == D3D11_USAGE_STAGING ? RK_STAGING : (d->BindFlags & D3D11_BIND_VERTEX_BUFFER) ? RK_VB
+                      : (d->BindFlags & D3D11_BIND_INDEX_BUFFER) ? RK_IB : (d->BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? RK_CB
+                      : (d->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) || (d->BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? RK_SBUF : RK_BUF;
+                res_track(a[3], k, d->ByteWidth);
+            }
+            if (d->BindFlags == D3D11_BIND_CONSTANT_BUFFER && d->Usage == D3D11_USAGE_DEFAULT &&
+                d->CPUAccessFlags == 0 && d->MiscFlags == 0 && d->ByteWidth > 0 && d->ByteWidth <= 2048) {
+                auto* b = *reinterpret_cast<ID3D11Buffer**>(a[3]);
+                if (b) {
+                    uint64_t bva = (uint64_t)(uintptr_t)b;
+                    w64_cb_register(bva, d->ByteWidth);
+                    auto* ct = new CbCacheTrack;
+                    ct->buf = bva;
+                    b->SetPrivateDataInterface(HP_CB_GUID, ct);
+                    ct->Release();
+                }
+            }
         }
         return r;
     }
@@ -637,10 +667,11 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     {
         static const Slot srv_slot[] = {
             { vidx(&ID3D11Device::CreateShaderResourceView), NK_SRV },
+            { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
         };
-        if ((k = probe<ID3D11Device5>(self, fn, srv_slot, 1))) return k;
-        if ((k = probe<ID3D11Device1>(self, fn, srv_slot, 1))) return k;
-        if ((k = probe<ID3D11Device>(self, fn, srv_slot, 1))) return k;
+        if ((k = probe<ID3D11Device5>(self, fn, srv_slot, 2))) return k;
+        if ((k = probe<ID3D11Device1>(self, fn, srv_slot, 2))) return k;
+        if ((k = probe<ID3D11Device>(self, fn, srv_slot, 2))) return k;
     }
     if (getenv("HP_TEXLOG") || getenv("HP_RESLOG") || (getenv("W64_LOW_TEX") && atoi(getenv("W64_LOW_TEX")) >= 16)) {
         static const Slot dev[] = {
@@ -936,6 +967,7 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // waits on it before each frame.
 extern "C" void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 extern "C" void w64_jit_prof_snapshot(uint64_t out[4]) __attribute__((weak));
+extern "C" void w64_jit_hot_pc_dump(void) __attribute__((weak));
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
 static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
@@ -1411,6 +1443,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
               w64_log_error("[dxgi] proof-v2 summary ok=%lu presents=%lu bad=%lu window-fps=%.1f",
                             ok, n, bad, now > t_win ? 600.0 / ((now - t_win) / 1e9) : 0.0);
               w64_prof_dump_and_reset();
+              if (w64_jit_hot_pc_dump) w64_jit_hot_pc_dump();
               t_win = now;
 #ifdef __ANDROID__
               if (ok == 1200 || ok == 1800) {

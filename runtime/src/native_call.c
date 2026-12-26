@@ -252,6 +252,7 @@ static int kind_of(CPU *c, uint64_t fn)
 }
 
 typedef uint64_t (*ncall4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*ncall6_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ncall7_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -556,6 +557,7 @@ static inline int w64_d3d_state_call(d3d_sc_t *sc, int kind, uint64_t a0, uint64
     if (__builtin_expect(a0 != 0, 1)) {
         if (__builtin_expect(kind == NK_STATE_CLEAR || kind == NK_STATE_EXEC_CL, 0)) {
             sc->valid = 0;
+            w64_cb_inval_all();
             *rax_out = ((ncall4_t)(uintptr_t)fn)(a0, a1, a2, a3);
             return 1;
         }
@@ -907,8 +909,166 @@ static const char *w64_nk_name(int k)
     }
 }
 
+/* Perf #73: Safe small Constant Buffer UpdateSubresource dedup + remaining D3D11 inline fast paths.
+ * Only tracks pure DEFAULT-usage, CPUAccessFlags==0, MiscFlags==0, BIND_CONSTANT_BUFFER (<= 2048 B).
+ * Invalidated automatically on buffer Release, CopyResource, UpdateSubresource1, ClearState, ExecCL.
+ * Killswitch: W64_FAST_D3D73=0 disables both the new inline fast paths and CB UpdateSubresource dedup. */
+static inline int w64_fast73_on(void)
+{
+    static int s_f73 = -1;
+    if (__builtin_expect(s_f73 < 0, 0)) {
+        const char *e = getenv("W64_FAST_D3D73");
+        s_f73 = (!e || e[0] != '0') ? 1 : 0;
+    }
+    return s_f73;
+}
+
+#define W64_CB_META_SLOTS 4096u
+#define W64_CB_META_MASK  (W64_CB_META_SLOTS - 1u)
+#define W64_CB_MAX_BYTES  2048u
+#define W64_CB_TLS_SLOTS  256u
+#define W64_CB_TLS_MASK   (W64_CB_TLS_SLOTS - 1u)
+
+typedef struct {
+    _Atomic uint64_t buf;
+    _Atomic uint64_t meta; /* (uint64_t)gen << 32 | size */
+} w64_cb_meta_t;
+
+static w64_cb_meta_t g_cb_meta[W64_CB_META_SLOTS];
+static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_cb_gen_seq = 1;
+static _Atomic uint32_t g_cb_epoch __attribute__((aligned(64))) = 1;
+static _Atomic uint64_t g_cb_dedup_hits __attribute__((aligned(64))) = 0;
+static _Atomic uint64_t g_cb_dedup_miss = 0;
+
+static inline uint32_t w64_cb_hash(uint64_t buf)
+{
+    return (uint32_t)((buf * 0x9E3779B97F4A7C15ull) >> 52);
+}
+
+static inline void w64_cb_inval_all(void)
+{
+    atomic_fetch_add_explicit(&g_cb_epoch, 1, memory_order_release);
+}
+
+void w64_cb_register(uint64_t buf, uint32_t size)
+{
+    if (!buf || size == 0 || size > W64_CB_MAX_BYTES) return;
+    pthread_mutex_lock(&g_cb_mu);
+    uint32_t base = w64_cb_hash(buf) & W64_CB_META_MASK;
+    uint32_t empty = W64_CB_META_SLOTS;
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t idx = (base + i) & W64_CB_META_MASK;
+        uint64_t b = atomic_load_explicit(&g_cb_meta[idx].buf, memory_order_relaxed);
+        if (b == buf) {
+            uint32_t gen = ++g_cb_gen_seq;
+            if (!gen) gen = ++g_cb_gen_seq;
+            atomic_store_explicit(&g_cb_meta[idx].meta, ((uint64_t)gen << 32) | (uint64_t)size, memory_order_release);
+            w64_cb_inval_all();
+            pthread_mutex_unlock(&g_cb_mu);
+            return;
+        }
+        if (b == 0 && empty == W64_CB_META_SLOTS) empty = idx;
+    }
+    if (empty != W64_CB_META_SLOTS) {
+        uint32_t gen = ++g_cb_gen_seq;
+        if (!gen) gen = ++g_cb_gen_seq;
+        atomic_store_explicit(&g_cb_meta[empty].meta, ((uint64_t)gen << 32) | (uint64_t)size, memory_order_relaxed);
+        atomic_store_explicit(&g_cb_meta[empty].buf, buf, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_cb_mu);
+}
+
+void w64_cb_unregister(uint64_t buf)
+{
+    if (!buf) return;
+    pthread_mutex_lock(&g_cb_mu);
+    uint32_t base = w64_cb_hash(buf) & W64_CB_META_MASK;
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t idx = (base + i) & W64_CB_META_MASK;
+        if (atomic_load_explicit(&g_cb_meta[idx].buf, memory_order_relaxed) == buf) {
+            atomic_store_explicit(&g_cb_meta[idx].buf, 0, memory_order_release);
+            atomic_store_explicit(&g_cb_meta[idx].meta, 0, memory_order_relaxed);
+            w64_cb_inval_all();
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_cb_mu);
+}
+
+static inline uint32_t w64_cb_lookup(uint64_t buf, uint32_t *gen_out)
+{
+    uint32_t base = w64_cb_hash(buf) & W64_CB_META_MASK;
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t idx = (base + i) & W64_CB_META_MASK;
+        if (atomic_load_explicit(&g_cb_meta[idx].buf, memory_order_acquire) == buf) {
+            uint64_t m = atomic_load_explicit(&g_cb_meta[idx].meta, memory_order_acquire);
+            if (atomic_load_explicit(&g_cb_meta[idx].buf, memory_order_acquire) == buf && m != 0) {
+                *gen_out = (uint32_t)(m >> 32);
+                return (uint32_t)m;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t ctx;
+    uint64_t dst;
+    uint32_t gen;
+    uint32_t epoch;
+    uint32_t size;
+    uint32_t pad;
+    uint8_t  data[W64_CB_MAX_BYTES];
+} w64_cb_tls_slot_t;
+
+static __thread w64_cb_tls_slot_t *t_cb_cache = NULL;
+
+static inline int w64_cb_try_dedup(uint64_t ctx, uint64_t dst, uint32_t sub, uint64_t box, uint64_t src)
+{
+    if (__builtin_expect(sub != 0 || box != 0 || src == 0 || !ctx || !dst, 0)) return 0;
+    uint32_t gen = 0;
+    uint32_t size = w64_cb_lookup(dst, &gen);
+    if (__builtin_expect(size == 0 || size > W64_CB_MAX_BYTES, 1)) return 0;
+    if (__builtin_expect(!t_cb_cache, 0)) {
+        t_cb_cache = (w64_cb_tls_slot_t *)calloc(W64_CB_TLS_SLOTS, sizeof(w64_cb_tls_slot_t));
+        if (!t_cb_cache) return 0;
+    }
+    uint32_t ep = atomic_load_explicit(&g_cb_epoch, memory_order_acquire);
+    uint32_t ti = (uint32_t)(((dst >> 5) ^ (dst >> 13)) & W64_CB_TLS_MASK);
+    w64_cb_tls_slot_t *s = &t_cb_cache[ti];
+    const void *sp = (const void *)(uintptr_t)src;
+    if (__builtin_expect(s->dst == dst && s->ctx == ctx && s->gen == gen && s->epoch == ep && s->size == size, 1)) {
+        if (memcmp(s->data, sp, size) == 0) {
+            t_nc.sc.hits++;
+            t_nc.sc.total++;
+            atomic_fetch_add_explicit(&g_cb_dedup_hits, 1, memory_order_relaxed);
+            return 1;
+        }
+        memcpy(s->data, sp, size);
+        atomic_fetch_add_explicit(&g_cb_dedup_miss, 1, memory_order_relaxed);
+        return 0;
+    }
+    s->ctx = ctx;
+    s->dst = dst;
+    s->gen = gen;
+    s->epoch = ep;
+    s->size = size;
+    memcpy(s->data, sp, size);
+    atomic_fetch_add_explicit(&g_cb_dedup_miss, 1, memory_order_relaxed);
+    return 0;
+}
+
 void w64_prof_dump_and_reset(void)
 {
+    uint64_t cbh = atomic_exchange_explicit(&g_cb_dedup_hits, 0, memory_order_relaxed);
+    uint64_t cbm = atomic_exchange_explicit(&g_cb_dedup_miss, 0, memory_order_relaxed);
+    if (cbh + cbm > 0) {
+        w64_log_error("[perf73] cb-updsub-skip hits=%llu/%llu (%.1f%%)",
+                      (unsigned long long)cbh, (unsigned long long)(cbh + cbm),
+                      100.0 * (double)cbh / (double)(cbh + cbm));
+    }
     uint64_t sh = atomic_exchange_explicit(&g_sc_hits, 0, memory_order_relaxed);
     uint64_t st = atomic_exchange_explicit(&g_sc_total, 0, memory_order_relaxed);
     if (st > 0) {
@@ -996,9 +1156,15 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
     }
     if (__builtin_expect(kind == NK_UPD_SUB, 0)) {
         uint64_t sp = r[4];
+        uint64_t src = rd64(sp + 0x28);
+        if (__builtin_expect(w64_fast73_on() && w64_cb_try_dedup(r[1], r[2], (uint32_t)r[8], r[9], src), 0)) {
+            r[0] = 0;
+            r[4] = sp + 8;
+            return 1;
+        }
         t_nc.sc.miss[NK_UPD_SUB]++;
         r[0] = ((ncall7_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
-                                         rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38));
+                                         src, rd64(sp + 0x30), rd64(sp + 0x38));
         r[4] = sp + 8;
         return 1;
     }
@@ -1074,7 +1240,103 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             return 1;
         }
     }
+    /* Perf #73: inline fast paths for remaining hot D3D11 calls (DSSRV, VB, IL, IB, DrawIdx).
+     * Killswitch: W64_FAST_D3D73=0. */
+    if (__builtin_expect(w64_fast73_on() &&
+                         (kind == NK_STATE_DSSRV || kind == NK_STATE_VB ||
+                          kind == NK_STATE_IL || kind == NK_STATE_IB || kind == NK_DRAW_IDX), 0)) {
+        if (kind == NK_DRAW_IDX) {
+            if (__builtin_expect((uint32_t)r[2] == 0, 0)) { r[0] = 0; r[4] += 8; return 1; }
+            t_nc.sc.miss[NK_DRAW_IDX]++;
+            r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+            r[4] += 8;
+            return 1;
+        }
+        int ctx_ok = t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
+                     t_nc.sc.epoch == atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed);
+        if (__builtin_expect(ctx_ok, 1)) {
+            if (kind == NK_STATE_DSSRV) {
+                uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
+                if (__builtin_expect(num == 1 && slot < 16, 1)) {
+                    uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                    t_nc.sc.total++;
+                    if (t_nc.sc.ds_srv[slot] == v) {
+                        t_nc.sc.hits++;
+                        r[0] = 0;
+                        r[4] += 8;
+                        return 1;
+                    }
+                    t_nc.sc.ds_srv[slot] = v;
+                    if (w64_no_tess_srv_on() && atomic_load_explicit(&g_d3d_cur_ds, memory_order_acquire) == 0) {
+                        t_nc.sc.ds_srv_fn = fn;
+                        t_nc.sc.ds_srv_mask |= (uint16_t)(1u << slot);
+                        t_nc.sc.hits++;
+                        r[0] = 0;
+                        r[4] += 8;
+                        return 1;
+                    }
+                    t_nc.sc.miss[NK_STATE_DSSRV]++;
+                    r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                    r[4] += 8;
+                    return 1;
+                }
+            } else if (kind == NK_STATE_IL) {
+                t_nc.sc.total++;
+                if (t_nc.sc.il == r[2]) {
+                    t_nc.sc.hits++;
+                    r[0] = 0;
+                    r[4] += 8;
+                    return 1;
+                }
+                t_nc.sc.il = r[2];
+                t_nc.sc.miss[NK_STATE_IL]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
+            } else if (kind == NK_STATE_IB) {
+                t_nc.sc.total++;
+                if (t_nc.sc.ib == r[2] && t_nc.sc.ib_fmt == (uint32_t)r[8] && t_nc.sc.ib_off == (uint32_t)r[9]) {
+                    t_nc.sc.hits++;
+                    r[0] = 0;
+                    r[4] += 8;
+                    return 1;
+                }
+                t_nc.sc.ib = r[2];
+                t_nc.sc.ib_fmt = (uint32_t)r[8];
+                t_nc.sc.ib_off = (uint32_t)r[9];
+                t_nc.sc.miss[NK_STATE_IB]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
+            } else if (kind == NK_STATE_VB) {
+                uint32_t start = (uint32_t)r[2], num = (uint32_t)r[8];
+                if (__builtin_expect(num == 1 && start < 16, 1)) {
+                    uint64_t sp = r[4];
+                    uint64_t st_raw = rd64(sp + 0x28);
+                    uint64_t of_raw = rd64(sp + 0x30);
+                    uint64_t b = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                    uint32_t st = st_raw ? *(const uint32_t *)(uintptr_t)st_raw : 0;
+                    uint32_t of = of_raw ? *(const uint32_t *)(uintptr_t)of_raw : 0;
+                    t_nc.sc.total++;
+                    if (t_nc.sc.vb[start] == b && t_nc.sc.vb_stride[start] == st && t_nc.sc.vb_off[start] == of) {
+                        t_nc.sc.hits++;
+                        r[0] = 0;
+                        r[4] = sp + 8;
+                        return 1;
+                    }
+                    t_nc.sc.vb[start] = b;
+                    t_nc.sc.vb_stride[start] = st;
+                    t_nc.sc.vb_off[start] = of;
+                    t_nc.sc.miss[NK_STATE_VB]++;
+                    r[0] = ((ncall6_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9], st_raw, of_raw);
+                    r[4] = sp + 8;
+                    return 1;
+                }
+            }
+        }
+    }
     if (__builtin_expect(kind == NK_REG4 || (kind >= NK_UNMAP && kind <= NK_SETPRED), 1)) {
+        if (__builtin_expect(kind == NK_COPY_RES, 0)) w64_cb_inval_all();
         t_nc.sc.miss[kind]++;
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
         r[4] += 8;
@@ -1148,6 +1410,7 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
                 t_nc.sc.hs_srv_mask = 0;
             }
         }
+        if (__builtin_expect(kind == NK_UPD_SUB1, 0)) w64_cb_inval_all();
         t_nc.sc.miss[kind]++;
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
@@ -1244,6 +1507,7 @@ void w64_native_call(CPU *c, uint64_t fn)
                 t_nc.sc.hs_srv_mask = 0;
             }
         }
+        if (__builtin_expect(kind == NK_UPD_SUB || kind == NK_UPD_SUB1, 0)) w64_cb_inval_all();
         t_nc.sc.miss[kind]++;
         c->rax = ((ncall8_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9,
                                            rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));

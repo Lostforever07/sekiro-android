@@ -4,7 +4,7 @@
 
 use crate::cpu::*;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 // Optional NT hooks bound by nt_driver64.h at arming.
 pub static NT_TURN_ENTER: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -541,6 +541,7 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     let new_rsp = cpu.r[4].wrapping_sub(8);
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
+    hot_pc_sample_call(target);
     cpu.call_depth += 1;
     let rc = if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
         invoke_jit(c, target, func, has_eh)
@@ -569,6 +570,7 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
 
+    hot_pc_sample_call(target);
     cpu.call_depth += 1;
     let rc = nt_dispatch_one(c, target, resume, new_rsp);
     if rc == SE_OK && cpu.rip == resume {
@@ -707,6 +709,7 @@ pub unsafe extern "C" fn se_jit_poll_nt(c: *mut SeCpu, add_steps: u64) -> i32 {
     if cpu.error != SE_OK {
         return cpu.error;
     }
+    hot_pc_sample_poll(cpu.rip);
     cpu.steps = cpu.steps.saturating_add(add_steps);
     if cpu.steps > cpu.step_limit {
         cpu.error = SE_STEPS;
@@ -1070,4 +1073,104 @@ pub unsafe extern "C" fn w64_jit_prof_snapshot(out: *mut u64) {
     if !out.is_null() {
         for i in 0..4 { *out.add(i) = 0; }
     }
+}
+
+// Perf #73: Lightweight lock-free Hot-PC sampler for #74 ARM64 NEON HLE target discovery.
+// Samples se_jit_poll_nt (every 4096 loop back-edges) and 1-in-64 NT calls in 0x140000000..0x200000000.
+// Killswitch: W64_HOT_PC=0. Zero signals, zero allocations on hot path, zero cache version bump.
+const HOT_PC_SLOTS: usize = 512;
+const HOT_PC_MASK: usize = HOT_PC_SLOTS - 1;
+#[allow(clippy::declare_interior_mutable_const)]
+const HOT_ZERO_U64: AtomicU64 = AtomicU64::new(0);
+static HOT_POLL_VA: [AtomicU64; HOT_PC_SLOTS] = [HOT_ZERO_U64; HOT_PC_SLOTS];
+static HOT_POLL_CNT: [AtomicU64; HOT_PC_SLOTS] = [HOT_ZERO_U64; HOT_PC_SLOTS];
+static HOT_CALL_VA: [AtomicU64; HOT_PC_SLOTS] = [HOT_ZERO_U64; HOT_PC_SLOTS];
+static HOT_CALL_CNT: [AtomicU64; HOT_PC_SLOTS] = [HOT_ZERO_U64; HOT_PC_SLOTS];
+static HOT_CALL_TICK: AtomicU64 = AtomicU64::new(0);
+static HOT_PC_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[inline(always)]
+fn hot_pc_enabled() -> bool {
+    *HOT_PC_ENABLED.get_or_init(|| {
+        std::env::var("W64_HOT_PC").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
+#[inline(always)]
+fn hot_pc_record(va_arr: &[AtomicU64; HOT_PC_SLOTS], cnt_arr: &[AtomicU64; HOT_PC_SLOTS], va: u64) {
+    if !(0x14000_0000..0x20000_0000).contains(&va) {
+        return;
+    }
+    let mut h = ((va.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize & HOT_PC_MASK;
+    for _ in 0..8 {
+        let cur = va_arr[h].load(Ordering::Relaxed);
+        if cur == va {
+            cnt_arr[h].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0 {
+            if va_arr[h].compare_exchange(0, va, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                cnt_arr[h].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if va_arr[h].load(Ordering::Relaxed) == va {
+                cnt_arr[h].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        h = (h + 1) & HOT_PC_MASK;
+    }
+}
+
+#[inline(always)]
+fn hot_pc_sample_poll(rip: u64) {
+    if hot_pc_enabled() {
+        hot_pc_record(&HOT_POLL_VA, &HOT_POLL_CNT, rip);
+    }
+}
+
+#[inline(always)]
+fn hot_pc_sample_call(target: u64) {
+    if hot_pc_enabled() && (HOT_CALL_TICK.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+        hot_pc_record(&HOT_CALL_VA, &HOT_CALL_CNT, target);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_hot_pc_dump() {
+    if !hot_pc_enabled() {
+        return;
+    }
+    let mut polls: Vec<(u64, u64)> = Vec::new();
+    let mut calls: Vec<(u64, u64)> = Vec::new();
+    let mut poll_tot: u64 = 0;
+    let mut call_tot: u64 = 0;
+    for i in 0..HOT_PC_SLOTS {
+        let c = HOT_POLL_CNT[i].swap(0, Ordering::Relaxed);
+        let v = HOT_POLL_VA[i].swap(0, Ordering::Relaxed);
+        if c > 0 && v != 0 {
+            poll_tot += c;
+            polls.push((c, v));
+        }
+        let cc = HOT_CALL_CNT[i].swap(0, Ordering::Relaxed);
+        let cv = HOT_CALL_VA[i].swap(0, Ordering::Relaxed);
+        if cc > 0 && cv != 0 {
+            call_tot += cc;
+            calls.push((cc, cv));
+        }
+    }
+    if poll_tot == 0 && call_tot == 0 {
+        return;
+    }
+    polls.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    calls.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut line = format!("[perf73-hotpc] poll(tot={poll_tot})");
+    for (c, v) in polls.iter().take(8) {
+        line.push_str(&format!(" 0x{v:x}:{c}"));
+    }
+    line.push_str(&format!(" | call64(tot={call_tot})"));
+    for (c, v) in calls.iter().take(8) {
+        line.push_str(&format!(" 0x{v:x}:{c}"));
+    }
+    eprintln!("{line}");
 }
