@@ -572,7 +572,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
                 res_track(a[3], k, d->ByteWidth);
             }
             if (d->BindFlags == D3D11_BIND_CONSTANT_BUFFER && d->Usage == D3D11_USAGE_DEFAULT &&
-                d->CPUAccessFlags == 0 && d->MiscFlags == 0 && d->ByteWidth > 0 && d->ByteWidth <= 2048) {
+                d->CPUAccessFlags == 0 && d->MiscFlags == 0 && d->ByteWidth > 0 && d->ByteWidth <= 4096) {
                 auto* b = *reinterpret_cast<ID3D11Buffer**>(a[3]);
                 if (b) {
                     uint64_t bva = (uint64_t)(uintptr_t)b;
@@ -1183,6 +1183,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             static fn_set_threads adpf_set_threads = nullptr;
             static int32_t render_tid = 0;
             static uint32_t last_worker_gen = 0xFFFFFFFFu;
+            static int32_t dxvk_cs_tids[4] = {0};
+            static int dxvk_cs_cnt = 0;
+            static int last_dxvk_cs_cnt = -1;
             if (!perf_init) {
                 perf_init = 1;
                 int32_t tid = (int32_t)syscall(SYS_gettid);
@@ -1350,7 +1353,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                                 s_logged_split = 1;
                                                 const char* eg = getenv("W64_GUEST_ALL_NONPRIME");
                                                 int g_all = (eg && eg[0] == '1') ? 1 : 0;
-                                                w64_log_error("[perf77] worker-affinity fast=0x%lx(%d) guest=0x%lx(%d) slow=0x%lx(%d) min=%ld max=%ld",
+                                                w64_log_error("[perf78] worker-affinity fast=0x%lx(%d) guest=0x%lx(%d) slow=0x%lx(%d) min=%ld max=%ld",
                                                               fast_mask, fc, g_all ? np_mask : fast_mask, g_all ? np_cnt : fc, slow_mask, sc, min_f, max_f);
                                             }
                                         }
@@ -1389,6 +1392,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                             int target_nice = is_shader ? 10 : (is_cs ? -2 : 0);
                                             if (is_shader || is_cs) setpriority(PRIO_PROCESS, (id_t)t, target_nice);
                                             if (iso_cnt < 64) iso_tids[iso_cnt++] = t;
+                                            if (is_cs && dxvk_cs_cnt < 4) {
+                                                dxvk_cs_tids[dxvk_cs_cnt++] = t;
+                                            }
                                             if (is_shader || is_cs) {
                                                 w64_log_error("[perf74] isolated %s tid=%d mask=0x%lx nice=%d",
                                                               comm, t, use_mask, target_nice);
@@ -1408,18 +1414,29 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             if (adpf_sess && adpf_set_threads && render_tid > 0) {
                 uint32_t cur_gen = 0;
                 w64_get_worker_tids(nullptr, 0, &cur_gen);
-                if (cur_gen != last_worker_gen) {
+                if (cur_gen != last_worker_gen || dxvk_cs_cnt != last_dxvk_cs_cnt) {
                     int32_t wtids[16];
                     uint32_t wn = w64_get_worker_tids(wtids, 15, &cur_gen);
-                    int32_t all[16];
+                    int32_t all[20];
                     uint32_t cnt = 0;
                     all[cnt++] = render_tid;
-                    for (uint32_t i = 0; i < wn && cnt < 16; i++) {
+                    /* Perf #78: register dxvk-cs and dxvk-submit in ADPF session so PowerHAL
+                     * boosts DXVK command submission alongside SDLThread and guest workers. */
+                    const char* e_cs_adpf = getenv("W64_ADPF_DXVK");
+                    if (!e_cs_adpf || e_cs_adpf[0] != '0') {
+                        for (int ci = 0; ci < dxvk_cs_cnt && cnt < 20; ci++) {
+                            if (dxvk_cs_tids[ci] > 0 && dxvk_cs_tids[ci] != render_tid) {
+                                all[cnt++] = dxvk_cs_tids[ci];
+                            }
+                        }
+                    }
+                    for (uint32_t i = 0; i < wn && cnt < 20; i++) {
                         if (wtids[i] > 0 && wtids[i] != render_tid) all[cnt++] = wtids[i];
                     }
                     if (adpf_set_threads(adpf_sess, all, cnt) == 0) {
-                        w64_log_error("[perf] adpf setThreads count=%u (render=%d)", cnt, render_tid);
+                        w64_log_error("[perf78] adpf setThreads count=%u (render=%d dxvk=%d)", cnt, render_tid, dxvk_cs_cnt);
                     }
+                    last_dxvk_cs_cnt = dxvk_cs_cnt;
                     /* Perf #58c: worker affinity off by default (forcing 15 workers onto big cores
                      * fought render-tid and spiked proc-cpu to 172ms/4.5x). Set W64_WORKER_AFFINITY=1 to enable. */
                     const char* e_wa = getenv("W64_WORKER_AFFINITY");

@@ -911,10 +911,10 @@ static const char *w64_nk_name(int k)
     }
 }
 
-/* Perf #73: Safe small Constant Buffer UpdateSubresource dedup + remaining D3D11 inline fast paths.
- * Only tracks pure DEFAULT-usage, CPUAccessFlags==0, MiscFlags==0, BIND_CONSTANT_BUFFER (<= 2048 B).
+/* Perf #73 + #78: Safe Constant Buffer UpdateSubresource dedup + D3D11 inline fast paths.
+ * Only tracks pure DEFAULT-usage, CPUAccessFlags==0, MiscFlags==0, BIND_CONSTANT_BUFFER (<= 4096 B).
  * Invalidated automatically on buffer Release, CopyResource, UpdateSubresource1, ClearState, ExecCL.
- * Killswitch: W64_FAST_D3D73=0 disables both the new inline fast paths and CB UpdateSubresource dedup. */
+ * Killswitches: W64_FAST_D3D73=0 disables #73 paths; W64_FAST_D3D78=0 disables #78 additions. */
 static inline int w64_fast73_on(void)
 {
     static int s_f73 = -1;
@@ -925,9 +925,19 @@ static inline int w64_fast73_on(void)
     return s_f73;
 }
 
+static inline int w64_fast78_on(void)
+{
+    static int s_f78 = -1;
+    if (__builtin_expect(s_f78 < 0, 0)) {
+        const char *e = getenv("W64_FAST_D3D78");
+        s_f78 = (!e || e[0] != '0') ? 1 : 0;
+    }
+    return s_f78;
+}
+
 #define W64_CB_META_SLOTS 4096u
 #define W64_CB_META_MASK  (W64_CB_META_SLOTS - 1u)
-#define W64_CB_MAX_BYTES  2048u
+#define W64_CB_MAX_BYTES  4096u
 #define W64_CB_TLS_SLOTS  256u
 #define W64_CB_TLS_MASK   (W64_CB_TLS_SLOTS - 1u)
 
@@ -1030,6 +1040,26 @@ static __thread w64_cb_tls_slot_t *t_cb_cache = NULL;
 static inline int w64_cb_try_dedup(uint64_t ctx, uint64_t dst, uint32_t sub, uint64_t box, uint64_t src)
 {
     if (__builtin_expect(sub != 0 || box != 0 || src == 0 || !ctx || !dst, 0)) return 0;
+    uint32_t ep = atomic_load_explicit(&g_cb_epoch, memory_order_acquire);
+    uint32_t ti = (uint32_t)(((dst >> 5) ^ (dst >> 13)) & W64_CB_TLS_MASK);
+    const void *sp = (const void *)(uintptr_t)src;
+    /* Perf #78: TLS-first fast path. g_cb_epoch increments on every CB unregister,
+     * pointer reuse, CopyResource, UpdateSubresource1, ClearState, and ExecCL,
+     * so matching (dst, ctx, epoch) guarantees validity without touching g_cb_meta. */
+    if (__builtin_expect(w64_fast78_on() && t_cb_cache != NULL, 1)) {
+        w64_cb_tls_slot_t *s = &t_cb_cache[ti];
+        if (__builtin_expect(s->dst == dst && s->ctx == ctx && s->epoch == ep && s->size > 0, 1)) {
+            if (memcmp(s->data, sp, s->size) == 0) {
+                t_nc.sc.hits++;
+                t_nc.sc.total++;
+                atomic_fetch_add_explicit(&g_cb_dedup_hits, 1, memory_order_relaxed);
+                return 1;
+            }
+            memcpy(s->data, sp, s->size);
+            atomic_fetch_add_explicit(&g_cb_dedup_miss, 1, memory_order_relaxed);
+            return 0;
+        }
+    }
     uint32_t gen = 0;
     uint32_t size = w64_cb_lookup(dst, &gen);
     if (__builtin_expect(size == 0 || size > W64_CB_MAX_BYTES, 1)) return 0;
@@ -1037,11 +1067,8 @@ static inline int w64_cb_try_dedup(uint64_t ctx, uint64_t dst, uint32_t sub, uin
         t_cb_cache = (w64_cb_tls_slot_t *)calloc(W64_CB_TLS_SLOTS, sizeof(w64_cb_tls_slot_t));
         if (!t_cb_cache) return 0;
     }
-    uint32_t ep = atomic_load_explicit(&g_cb_epoch, memory_order_acquire);
-    uint32_t ti = (uint32_t)(((dst >> 5) ^ (dst >> 13)) & W64_CB_TLS_MASK);
     w64_cb_tls_slot_t *s = &t_cb_cache[ti];
-    const void *sp = (const void *)(uintptr_t)src;
-    if (__builtin_expect(s->dst == dst && s->ctx == ctx && s->gen == gen && s->epoch == ep && s->size == size, 1)) {
+    if (__builtin_expect(s->dst == dst && s->ctx == ctx && s->gen == gen && s->epoch == ep && s->size == size, 0)) {
         if (memcmp(s->data, sp, size) == 0) {
             t_nc.sc.hits++;
             t_nc.sc.total++;
@@ -1067,7 +1094,7 @@ void w64_prof_dump_and_reset(void)
     uint64_t cbh = atomic_exchange_explicit(&g_cb_dedup_hits, 0, memory_order_relaxed);
     uint64_t cbm = atomic_exchange_explicit(&g_cb_dedup_miss, 0, memory_order_relaxed);
     if (cbh + cbm > 0) {
-        w64_log_error("[perf73] cb-updsub-skip hits=%llu/%llu (%.1f%%)",
+        w64_log_error("[perf78] cb-updsub-skip hits=%llu/%llu (%.1f%%)",
                       (unsigned long long)cbh, (unsigned long long)(cbh + cbm),
                       100.0 * (double)cbh / (double)(cbh + cbm));
     }
@@ -1201,21 +1228,41 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
             if (__builtin_expect(ctx_ok, 1)) {
                 if (kind == NK_STATE_VSCB || kind == NK_STATE_PSCB) {
                     uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
-                    if (__builtin_expect(num == 1 && slot < 14, 1)) {
+                    if (__builtin_expect(num >= 1 && num <= 14 && slot + num <= 14 && (num == 1 || w64_fast78_on()), 1)) {
                         uint64_t *arr = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb : t_nc.sc.ps_cb;
                         uint32_t *offs = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb_off : t_nc.sc.ps_cb_off;
                         uint32_t *cnts = (kind == NK_STATE_VSCB) ? t_nc.sc.vs_cb_cnt : t_nc.sc.ps_cb_cnt;
-                        uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                        const uint64_t *src_arr = (const uint64_t *)(uintptr_t)r[9];
                         t_nc.sc.total++;
-                        if (arr[slot] == v && offs[slot] == 0 && cnts[slot] == 0) {
-                            t_nc.sc.hits++;
-                            r[0] = 0;
-                            r[4] += 8;
-                            return 1;
+                        if (__builtin_expect(num == 1, 1)) {
+                            uint64_t v = src_arr ? src_arr[0] : 0;
+                            if (arr[slot] == v && offs[slot] == 0 && cnts[slot] == 0) {
+                                t_nc.sc.hits++;
+                                r[0] = 0;
+                                r[4] += 8;
+                                return 1;
+                            }
+                            arr[slot] = v;
+                            offs[slot] = 0;
+                            cnts[slot] = 0;
+                        } else {
+                            int same = 1;
+                            for (uint32_t i = 0; i < num; i++) {
+                                uint64_t v = src_arr ? src_arr[i] : 0;
+                                if (arr[slot + i] != v || offs[slot + i] != 0 || cnts[slot + i] != 0) {
+                                    arr[slot + i] = v;
+                                    offs[slot + i] = 0;
+                                    cnts[slot + i] = 0;
+                                    same = 0;
+                                }
+                            }
+                            if (same) {
+                                t_nc.sc.hits++;
+                                r[0] = 0;
+                                r[4] += 8;
+                                return 1;
+                            }
                         }
-                        arr[slot] = v;
-                        offs[slot] = 0;
-                        cnts[slot] = 0;
                         t_nc.sc.miss[kind]++;
                         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
                         r[4] += 8;
@@ -1223,16 +1270,34 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
                     }
                 } else if (kind == NK_STATE_VSSRV) {
                     uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
-                    if (__builtin_expect(num == 1 && slot < 16, 1)) {
-                        uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                    if (__builtin_expect(num >= 1 && num <= 16 && slot + num <= 16 && (num == 1 || w64_fast78_on()), 1)) {
+                        const uint64_t *src_arr = (const uint64_t *)(uintptr_t)r[9];
                         t_nc.sc.total++;
-                        if (t_nc.sc.vs_srv[slot] == v) {
-                            t_nc.sc.hits++;
-                            r[0] = 0;
-                            r[4] += 8;
-                            return 1;
+                        if (__builtin_expect(num == 1, 1)) {
+                            uint64_t v = src_arr ? src_arr[0] : 0;
+                            if (t_nc.sc.vs_srv[slot] == v) {
+                                t_nc.sc.hits++;
+                                r[0] = 0;
+                                r[4] += 8;
+                                return 1;
+                            }
+                            t_nc.sc.vs_srv[slot] = v;
+                        } else {
+                            int same = 1;
+                            for (uint32_t i = 0; i < num; i++) {
+                                uint64_t v = src_arr ? src_arr[i] : 0;
+                                if (t_nc.sc.vs_srv[slot + i] != v) {
+                                    t_nc.sc.vs_srv[slot + i] = v;
+                                    same = 0;
+                                }
+                            }
+                            if (same) {
+                                t_nc.sc.hits++;
+                                r[0] = 0;
+                                r[4] += 8;
+                                return 1;
+                            }
                         }
-                        t_nc.sc.vs_srv[slot] = v;
                         t_nc.sc.miss[NK_STATE_VSSRV]++;
                         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
                         r[4] += 8;
@@ -1277,19 +1342,37 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
         if (__builtin_expect(ctx_ok, 1)) {
             if (kind == NK_STATE_DSSRV) {
                 uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
-                if (__builtin_expect(num == 1 && slot < 16, 1)) {
-                    uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
+                if (__builtin_expect(num >= 1 && num <= 16 && slot + num <= 16 && (num == 1 || w64_fast78_on()), 1)) {
+                    const uint64_t *src_arr = (const uint64_t *)(uintptr_t)r[9];
                     t_nc.sc.total++;
-                    if (t_nc.sc.ds_srv[slot] == v) {
-                        t_nc.sc.hits++;
-                        r[0] = 0;
-                        r[4] += 8;
-                        return 1;
+                    if (__builtin_expect(num == 1, 1)) {
+                        uint64_t v = src_arr ? src_arr[0] : 0;
+                        if (t_nc.sc.ds_srv[slot] == v) {
+                            t_nc.sc.hits++;
+                            r[0] = 0;
+                            r[4] += 8;
+                            return 1;
+                        }
+                        t_nc.sc.ds_srv[slot] = v;
+                    } else {
+                        int same = 1;
+                        for (uint32_t i = 0; i < num; i++) {
+                            uint64_t v = src_arr ? src_arr[i] : 0;
+                            if (t_nc.sc.ds_srv[slot + i] != v) {
+                                t_nc.sc.ds_srv[slot + i] = v;
+                                same = 0;
+                            }
+                        }
+                        if (same) {
+                            t_nc.sc.hits++;
+                            r[0] = 0;
+                            r[4] += 8;
+                            return 1;
+                        }
                     }
-                    t_nc.sc.ds_srv[slot] = v;
                     if (w64_no_tess_srv_on() && atomic_load_explicit(&g_d3d_cur_ds, memory_order_acquire) == 0) {
                         t_nc.sc.ds_srv_fn = fn;
-                        t_nc.sc.ds_srv_mask |= (uint16_t)(1u << slot);
+                        for (uint32_t i = 0; i < num; i++) t_nc.sc.ds_srv_mask |= (uint16_t)(1u << (slot + i));
                         t_nc.sc.hits++;
                         r[0] = 0;
                         r[4] += 8;
@@ -1352,6 +1435,82 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
                     r[4] = sp + 8;
                     return 1;
                 }
+            }
+        }
+    }
+    /* Perf #78: inline fast paths for remaining frequent state binds (PSSMP, VSSMP, RS, TOPO, DS, BS).
+     * Killswitch: W64_FAST_D3D78=0. */
+    if (__builtin_expect(w64_fast78_on() &&
+                         (kind == NK_STATE_PSSMP || kind == NK_STATE_VSSMP ||
+                          kind == NK_STATE_RS || kind == NK_STATE_TOPO ||
+                          kind == NK_STATE_DS || kind == NK_STATE_BS), 0)) {
+        if (__builtin_expect(t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
+                             t_nc.sc.epoch == atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed), 1)) {
+            if (kind == NK_STATE_PSSMP || kind == NK_STATE_VSSMP) {
+                uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
+                if (__builtin_expect(num >= 1 && num <= 16 && slot + num <= 16, 1)) {
+                    uint64_t *dst_arr = (kind == NK_STATE_PSSMP) ? t_nc.sc.ps_smp : t_nc.sc.vs_smp;
+                    const uint64_t *src_arr = (const uint64_t *)(uintptr_t)r[9];
+                    t_nc.sc.total++;
+                    int same = 1;
+                    for (uint32_t i = 0; i < num; i++) {
+                        uint64_t v = src_arr ? src_arr[i] : 0;
+                        if (dst_arr[slot + i] != v) { dst_arr[slot + i] = v; same = 0; }
+                    }
+                    if (same) { t_nc.sc.hits++; r[0] = 0; r[4] += 8; return 1; }
+                    t_nc.sc.miss[kind]++;
+                    r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                    r[4] += 8;
+                    return 1;
+                }
+            } else if (kind == NK_STATE_RS) {
+                t_nc.sc.total++;
+                if (t_nc.sc.rs == r[2]) { t_nc.sc.hits++; r[0] = 0; r[4] += 8; return 1; }
+                t_nc.sc.rs = r[2];
+                t_nc.sc.miss[NK_STATE_RS]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
+            } else if (kind == NK_STATE_TOPO) {
+                t_nc.sc.total++;
+                if (t_nc.sc.topo == (uint32_t)r[2]) { t_nc.sc.hits++; r[0] = 0; r[4] += 8; return 1; }
+                t_nc.sc.topo = (uint32_t)r[2];
+                t_nc.sc.miss[NK_STATE_TOPO]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
+            } else if (kind == NK_STATE_DS) {
+                t_nc.sc.total++;
+                if (t_nc.sc.dss == r[2] && t_nc.sc.stencil_ref == (uint32_t)r[8]) {
+                    t_nc.sc.hits++; r[0] = 0; r[4] += 8; return 1;
+                }
+                t_nc.sc.dss = r[2];
+                t_nc.sc.stencil_ref = (uint32_t)r[8];
+                t_nc.sc.miss[NK_STATE_DS]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
+            } else if (kind == NK_STATE_BS) {
+                uint32_t bf[4];
+                if (r[8]) {
+                    memcpy(bf, (const void *)(uintptr_t)r[8], 16);
+                } else {
+                    bf[0] = bf[1] = bf[2] = bf[3] = 0x3f800000u;
+                }
+                t_nc.sc.total++;
+                if (t_nc.sc.bs == r[2] && t_nc.sc.bs_mask == (uint32_t)r[9] &&
+                    t_nc.sc.bs_fac[0] == bf[0] && t_nc.sc.bs_fac[1] == bf[1] &&
+                    t_nc.sc.bs_fac[2] == bf[2] && t_nc.sc.bs_fac[3] == bf[3]) {
+                    t_nc.sc.hits++; r[0] = 0; r[4] += 8; return 1;
+                }
+                t_nc.sc.bs = r[2];
+                t_nc.sc.bs_mask = (uint32_t)r[9];
+                t_nc.sc.bs_fac[0] = bf[0]; t_nc.sc.bs_fac[1] = bf[1];
+                t_nc.sc.bs_fac[2] = bf[2]; t_nc.sc.bs_fac[3] = bf[3];
+                t_nc.sc.miss[NK_STATE_BS]++;
+                r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+                r[4] += 8;
+                return 1;
             }
         }
     }
