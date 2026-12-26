@@ -2559,7 +2559,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             if inline_icall_2slot_enabled() {
                 let probe1_blk = self.b.create_block();
                 self.b.set_cold_block(probe1_blk);
-                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn], probe1_blk, &[]);
+                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn.into()], probe1_blk, &[]);
                 self.b.seal_block(probe_blk);
 
                 self.b.switch_to_block(probe1_blk);
@@ -2575,10 +2575,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let no_eh1 = self.b.ins().icmp_imm(IntCC::Equal, eh_bit1, 0);
                 let ok2 = self.b.ins().band(va_ok1, fn_nz1);
                 let fast_hit1 = self.b.ins().band(ok2, no_eh1);
-                self.b.ins().brif(fast_hit1, fast_blk, &[slot_fn1], miss_blk, &[]);
+                self.b.ins().brif(fast_hit1, fast_blk, &[slot_fn1.into()], miss_blk, &[]);
                 self.b.seal_block(probe1_blk);
             } else {
-                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn], miss_blk, &[]);
+                self.b.ins().brif(fast_hit, fast_blk, &[slot_fn.into()], miss_blk, &[]);
                 self.b.seal_block(probe_blk);
             }
 
