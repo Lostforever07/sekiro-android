@@ -311,6 +311,25 @@ pub fn arm_tso_mode() -> u32 {
     })
 }
 
+/// Perf #72: Inline direct nt_table probe for indirect/virtual calls (default on).
+/// Killswitch: SE64_INLINE_ICALL=0 or W64_INLINE_ICALL=0.
+fn inline_icall_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if let Ok(v) = std::env::var("SE64_INLINE_ICALL") {
+            if v == "0" {
+                return false;
+            }
+        }
+        if let Ok(v) = std::env::var("W64_INLINE_ICALL") {
+            if v == "0" {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// Identify synchronization functions (containing LOCK/XCHG-mem/CMPXCHG/XADD/PAUSE/FENCE)
 /// and invariant spin-wait basic blocks (small self-looping blocks polling an invariant
 /// memory address without writing memory or advancing the pointer).
@@ -2294,6 +2313,109 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
         self.flush_blk_tso_store();
         self.flush_state_for_call_or_ret();
+        let res = self.b.ins().iconst(types::I64, resume_pc as i64);
+
+        if self.identity_mem && inline_icall_enabled() {
+            // Perf #72: Inline direct nt_table slot-0 probe for indirect/virtual calls.
+            // Bypasses se_jit_call_nt_guest frame + TLS L1_CACHE lookup on non-EH AOT hits.
+            // COM/Win32 thunks outside 0x140000000..0x200000000 skip the table load completely.
+            let probe_blk = self.b.create_block();
+            let fast_blk = self.b.create_block();
+            let miss_blk = self.b.create_block();
+            let fin_blk = self.b.create_block();
+            let fin_err_blk = self.b.create_block();
+            let miss_err_blk = self.b.create_block();
+            let ok_blk = self.b.create_block();
+            self.b.set_cold_block(miss_blk);
+            self.b.set_cold_block(fin_blk);
+            self.b.set_cold_block(fin_err_blk);
+            self.b.set_cold_block(miss_err_blk);
+
+            if direct_code_call {
+                self.b.ins().jump(probe_blk, &[]);
+            } else {
+                let pe_base = self.b.ins().iconst(types::I64, 0x14000_0000u64 as i64);
+                let pe_span = self.b.ins().iconst(types::I64, 0xC000_0000u64 as i64);
+                let rel = self.b.ins().isub(target, pe_base);
+                let in_pe = self.b.ins().icmp(IntCC::UnsignedLessThan, rel, pe_span);
+                self.b.ins().brif(in_pe, probe_blk, &[], miss_blk, &[]);
+            }
+
+            // Probe CodeTable slot 0: #[repr(C)] { target: u64 (+0), fn_ptr: usize (+8, bit 0 = has_eh) }.
+            self.b.switch_to_block(probe_blk);
+            let mul_k = self.b.ins().iconst(types::I64, 0x9E37_79B9_7F4A_7C15u64 as i64);
+            let h = self.b.ins().imul(target, mul_k);
+            let idx = self.b.ins().ushr_imm(h, 44);
+            let byte_off = self.b.ins().ishl_imm(idx, 4);
+            let slots_base = self.helper_ptr(HelperId::NtTableSlots);
+            let slot_addr = self.b.ins().iadd(slots_base, byte_off);
+            let slot_va = self.b.ins().load(types::I64, mf_trusted(), slot_addr, 0);
+            let slot_fn = self.b.ins().load(types::I64, mf_trusted(), slot_addr, 8);
+            let va_ok = self.b.ins().icmp(IntCC::Equal, slot_va, target);
+            let fn_nz = self.b.ins().icmp_imm(IntCC::NotEqual, slot_fn, 0);
+            let eh_bit = self.b.ins().band_imm(slot_fn, 1);
+            let no_eh = self.b.ins().icmp_imm(IntCC::Equal, eh_bit, 0);
+            let ok1 = self.b.ins().band(va_ok, fn_nz);
+            let fast_hit = self.b.ins().band(ok1, no_eh);
+            self.b.ins().brif(fast_hit, fast_blk, &[], miss_blk, &[]);
+            self.b.seal_block(probe_blk);
+
+            // Fast path: push resume_pc onto guest RSP and invoke compiled target directly.
+            self.b.switch_to_block(fast_blk);
+            let cur_rsp = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 32);
+            let new_rsp = self.b.ins().iadd_imm(cur_rsp, -8);
+            self.b.ins().store(mf_trusted(), new_rsp, self.cpu, 32);
+            self.b.ins().store(mf_trusted(), res, new_rsp, 0);
+            let fcall = self.b.ins().call_indirect(self.sig_cpu_i32, slot_fn, &[self.cpu]);
+            let frc = self.b.inst_results(fcall)[0];
+            let rip = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 128);
+            let rc_ok = self.b.ins().icmp_imm(IntCC::Equal, frc, SE_OK as i64);
+            let rip_ok = self.b.ins().icmp(IntCC::Equal, rip, res);
+            let ret_ok = self.b.ins().band(rc_ok, rip_ok);
+            self.b.ins().brif(ret_ok, ok_blk, &[], fin_blk, &[]);
+            self.b.seal_block(fast_blk);
+
+            // Cold tail-call / non-OK / unwind finish for fast-hit calls.
+            self.b.switch_to_block(fin_blk);
+            let fin_addr = self.helper_ptr(HelperId::FinishNtCallFast);
+            let frc64 = self.b.ins().sextend(types::I64, frc);
+            let fin_call = self.b.ins().call_indirect(self.sig_call_guest, fin_addr, &[self.cpu, frc64, res]);
+            let fin_rc = self.b.inst_results(fin_call)[0];
+            let fin_ok = self.b.ins().icmp_imm(IntCC::Equal, fin_rc, SE_OK as i64);
+            self.b.ins().brif(fin_ok, ok_blk, &[], fin_err_blk, &[]);
+            self.b.seal_block(fin_blk);
+
+            self.b.switch_to_block(fin_err_blk);
+            self.b.ins().return_(&[fin_rc]);
+            self.b.seal_block(fin_err_blk);
+
+            // Cold miss / collision / EH / COM / HLE fallback path.
+            self.b.switch_to_block(miss_blk);
+            let id = if direct_code_call {
+                HelperId::CallNtDirect
+            } else {
+                HelperId::CallNtGuest
+            };
+            let fn_addr = self.helper_ptr(id);
+            let mcall = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
+            let mrc = self.b.inst_results(mcall)[0];
+            let m_ok = self.b.ins().icmp_imm(IntCC::Equal, mrc, SE_OK as i64);
+            self.b.ins().brif(m_ok, ok_blk, &[], miss_err_blk, &[]);
+            self.b.seal_block(miss_blk);
+
+            self.b.switch_to_block(miss_err_blk);
+            self.b.ins().return_(&[mrc]);
+            self.b.seal_block(miss_err_blk);
+
+            self.b.switch_to_block(ok_blk);
+            self.b.seal_block(ok_blk);
+            let reload_flags = self.cur_live_flags != 0 || self.usage.writes_df;
+            self.load_state_from_cpu_masked(self.cur_post_call_gprs, self.cur_post_call_xmms, reload_flags);
+            self.dirty_gprs = 0;
+            self.dirty_xmms = 0;
+            return;
+        }
+
         let id = if self.identity_mem {
             if direct_code_call {
                 HelperId::CallNtDirect
@@ -2304,7 +2426,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             HelperId::CallGuest
         };
         let fn_addr = self.helper_ptr(id);
-        let res = self.b.ins().iconst(types::I64, resume_pc as i64);
         let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
         let rc = self.b.inst_results(call)[0];
         let ok_blk = self.b.create_block();

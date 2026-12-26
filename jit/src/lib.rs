@@ -747,6 +747,11 @@ fn sekiro_gx_off_mask() -> u32 {
         // the 13 Custom graphics sliders (W64_CUSTOM_GFX: 0 = true OFF, 1..3 = ON).
         // cv[10] (Water) is strictly ignored so Water ripples/physics are never touched.
         let preset = std::env::var("W64_GFX_PRESET").unwrap_or_default();
+        if preset == "low" {
+            // Performance (Low) preset: match Custom (all 0) GXScene RAM off mask
+            // (Water rendering itself stays playable because 0xf7dac0 is never patched).
+            return 0x3ff;
+        }
         if preset == "custom" {
             if let Ok(cgfx) = std::env::var("W64_CUSTOM_GFX") {
                 let cv: Vec<i32> = cgfx
@@ -1037,7 +1042,7 @@ pub unsafe extern "C" fn w64_jit_init(
                 }
             }
             if installed > 0 {
-                eprintln!("[perf60] installed {}/{} native ARM64 CRT/Math HLE hooks (cache=v27)", installed, extra_hle.len());
+                eprintln!("[perf60] installed {}/{} native ARM64 CRT/Math HLE hooks (cache=v{})", installed, extra_hle.len(), cache::CACHE_VERSION);
             }
         }
         let off_gx_ssr1 = 0x142680usize;
