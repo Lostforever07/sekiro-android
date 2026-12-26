@@ -1171,10 +1171,11 @@ pub unsafe extern "C" fn w64_jit_hot_pc_dump() {
     line.push_str(&format!(" | call64(tot={call_tot})"));
     for (idx, (c, v)) in calls.iter().take(8).enumerate() {
         if idx < 4 {
+            let pd = crate::nt_table_probe_depth(*v);
             let tag = match crate::nt_fast_lookup_global(*v) {
-                Some((_, true)) => "(eh=1)",
-                Some((_, false)) => "(eh=0)",
-                None => "(miss)",
+                Some((_, true)) => format!("(eh=1,s={pd})"),
+                Some((_, false)) => format!("(eh=0,s={pd})"),
+                None => format!("(miss,s={pd})"),
             };
             line.push_str(&format!(" 0x{v:x}:{c}{tag}"));
         } else {

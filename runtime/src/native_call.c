@@ -1136,17 +1136,35 @@ int w64_native_call_fast_r(uint64_t *r, const void *xmm, uint64_t fn)
      * (PSSRV, UpdSub, VSCB, PSCB, VSSRV, PS, VS). Killswitch for #71 additions: W64_FAST_D3D71=0. */
     if (__builtin_expect(kind == NK_STATE_PSSRV, 0)) {
         uint32_t slot = (uint32_t)r[2], num = (uint32_t)r[8];
-        if (__builtin_expect(num == 1 && slot < 32 && t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
+        if (__builtin_expect(num >= 1 && num <= 16 && slot + num <= 32 && t_nc.sc.valid && t_nc.sc.ctx == r[1] &&
                              t_nc.sc.epoch == atomic_load_explicit(&g_d3d_epoch, memory_order_relaxed), 1)) {
             t_nc.sc.total++;
-            uint64_t v = r[9] ? *(const uint64_t *)(uintptr_t)r[9] : 0;
-            if (t_nc.sc.ps_srv[slot] == v) {
-                t_nc.sc.hits++;
-                r[0] = 0;
-                r[4] += 8;
-                return 1;
+            const uint64_t *arr = (const uint64_t *)(uintptr_t)r[9];
+            if (__builtin_expect(num == 1, 1)) {
+                uint64_t v = arr ? arr[0] : 0;
+                if (t_nc.sc.ps_srv[slot] == v) {
+                    t_nc.sc.hits++;
+                    r[0] = 0;
+                    r[4] += 8;
+                    return 1;
+                }
+                t_nc.sc.ps_srv[slot] = v;
+            } else {
+                int same = 1;
+                for (uint32_t i = 0; i < num; i++) {
+                    uint64_t v = arr ? arr[i] : 0;
+                    if (t_nc.sc.ps_srv[slot + i] != v) {
+                        t_nc.sc.ps_srv[slot + i] = v;
+                        same = 0;
+                    }
+                }
+                if (same) {
+                    t_nc.sc.hits++;
+                    r[0] = 0;
+                    r[4] += 8;
+                    return 1;
+                }
             }
-            t_nc.sc.ps_srv[slot] = v;
             t_nc.sc.miss[NK_STATE_PSSRV]++;
             r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
             r[4] += 8;

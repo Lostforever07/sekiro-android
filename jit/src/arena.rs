@@ -121,6 +121,27 @@ impl CodeTable {
         Some(Self::unpack(raw))
     }
 
+    /// Perf #76: diagnostic probe depth (0..7 = slot index, 8 = fallback map, -1 = absent).
+    pub fn probe_depth(&self, target: u64) -> i32 {
+        let h = Self::hash(target);
+        for probe in 0..8 {
+            let slot = &self.slots[(h + probe) & CACHE_MASK];
+            let k = slot.target.load(Ordering::Relaxed);
+            if k == target {
+                if !slot.fn_ptr.load(Ordering::Acquire).is_null() {
+                    return probe as i32;
+                }
+            } else if k == 0 {
+                break;
+            }
+        }
+        if self.fallback.lock().unwrap().contains_key(&target) {
+            8
+        } else {
+            -1
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn get_slow_raw(&self, target: u64, h: usize) -> Option<usize> {

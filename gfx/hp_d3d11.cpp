@@ -1348,8 +1348,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                             slow_set = ss; slow_mask = sm;
                                             if (!s_logged_split) {
                                                 s_logged_split = 1;
-                                                w64_log_error("[perf74] worker-affinity fast=0x%lx(%d) slow=0x%lx(%d) min=%ld max=%ld",
-                                                              fast_mask, fc, slow_mask, sc, min_f, max_f);
+                                                const char* eg = getenv("W64_GUEST_ALL_NONPRIME");
+                                                int g_all = (!eg || eg[0] != '0') ? 1 : 0;
+                                                w64_log_error("[perf76] worker-affinity fast=0x%lx(%d) guest=0x%lx(%d) slow=0x%lx(%d) min=%ld max=%ld",
+                                                              fast_mask, fc, g_all ? np_mask : fast_mask, g_all ? np_cnt : fc, slow_mask, sc, min_f, max_f);
                                             }
                                         }
                                     }
@@ -1376,8 +1378,13 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                                         int is_cs = (strncmp(comm, "dxvk-cs", 7) == 0 || strncmp(comm, "dxvk-submit", 11) == 0);
                                         int is_guest = (comm[0] == 'g' && comm[1] == '_');
                                         if (is_shader || is_cs || is_guest) {
-                                            cpu_set_t* use_set = is_shader ? &slow_set : &fast_set;
-                                            unsigned long use_mask = is_shader ? slow_mask : fast_mask;
+                                            static int s_guest_np = -1;
+                                            if (s_guest_np < 0) {
+                                                const char* eg = getenv("W64_GUEST_ALL_NONPRIME");
+                                                s_guest_np = (!eg || eg[0] != '0') ? 1 : 0;
+                                            }
+                                            cpu_set_t* use_set = is_shader ? &slow_set : (is_guest && s_guest_np ? &non_prime : &fast_set);
+                                            unsigned long use_mask = is_shader ? slow_mask : (is_guest && s_guest_np ? np_mask : fast_mask);
                                             sched_setaffinity(t, sizeof(*use_set), use_set);
                                             int target_nice = is_shader ? 10 : (is_cs ? -2 : 0);
                                             if (is_shader || is_cs) setpriority(PRIO_PROCESS, (id_t)t, target_nice);

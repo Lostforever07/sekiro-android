@@ -677,6 +677,10 @@ pub(crate) fn nt_table_slots_ptr() -> usize {
     engine().nt_table.slots_ptr() as usize
 }
 
+pub(crate) fn nt_table_probe_depth(target: u64) -> i32 {
+    engine().nt_table.probe_depth(target)
+}
+
 #[inline(always)]
 pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
     let p = ENGINE_PTR.load(std::sync::atomic::Ordering::Relaxed);
